@@ -19,6 +19,7 @@ const ASK_TTL = 30 * 60;      // δευτ.: πόσο περιμένει να γ�
 const BATCH = 20;             // αγορές ανά εκτέλεση (το δωρεάν πλάνο επιτρέπει 50 εξωτερικές κλήσεις)
 const ERROR_ALERT_AFTER = 5;  // συνεχόμενα αποτυχημένα λεπτά πριν σε ειδοποιήσει
 export const DEMO_OFFER = [0.13, 300];
+const DEFAULT_PRICE_WARN = 0.5; // $ ανά αριθμό: πάνω από αυτό, προειδοποίηση στην κορυφή του μηνύματος (ρύθμιση PRICE_WARN)
 
 export class HeroError extends Error {
   constructor(title, details = "") {
@@ -190,10 +191,35 @@ export class Bot {
       [{ text: "✏️ Άλλος αριθμός…", callback_data: `a|${key}${d}` }]];
   }
 
-  async alert(key, offer, demo = false, title = "🔔 Διαθέσιμο στο HeroSMS!") {
+  priceWarnLimit() {
+    const v = Number(this.env.PRICE_WARN);
+    return this.env.PRICE_WARN && v > 0 ? v : DEFAULT_PRICE_WARN;
+  }
+
+  /** Γραμμή προειδοποίησης για την κορυφή του μηνύματος, όταν η τιμή ανά αριθμό ξεπερνά το όριο. */
+  priceWarning(price) {
+    const limit = this.priceWarnLimit();
+    return price > limit
+      ? `⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – $${price} ανά αριθμό (πάνω από $${limit.toFixed(2)}) ⚠️⚠️\n\n`
+      : "";
+  }
+
+  /** Θυμάται την τελευταία τιμή που είδε, ώστε ο αυτόματος έλεγχος να καταλαβαίνει την αλλαγή. */
+  async rememberPrice(key, price) {
+    if (price == null || !Number.isFinite(price)) return;
+    const prices = (await this.storage.get("prices")) || {};
+    if (prices[key] === price) return;
+    prices[key] = price;
+    await this.storage.put("prices", prices);
+  }
+
+  /** oldPrice: αν δοθεί, το μήνυμα δείχνει την αλλαγή «παλιά → νέα». */
+  async alert(key, offer, demo = false, title = "🔔 Διαθέσιμο στο HeroSMS!", oldPrice = null) {
     const [price, qty] = offer;
-    const head = demo ? "🧪 DEMO – εικονική ειδοποίηση\n" : "";
-    const text = `${head}${title}\n${await this.label(key)}\nΠοσότητα: ${qty} αριθμοί\nΤιμή: $${price}\n${this.heroBase()}`;
+    const head = this.priceWarning(price) + (demo ? "🧪 DEMO – εικονική ειδοποίηση\n" : "");
+    const priceLine = oldPrice == null ? `Τιμή: $${price}`
+      : `Τιμή: $${oldPrice} → $${price} ${price > oldPrice ? "📈 ανέβηκε" : "📉 έπεσε"}`;
+    const text = `${head}${title}\n${await this.label(key)}\nΠοσότητα: ${qty} αριθμοί\n${priceLine}\n${this.heroBase()}`;
     const buttons = Bot.parseKey(key).hours ? Bot.buyButtons(key, qty, demo) : null; // αγορά μόνο για ενοικιάσεις
     await this.send(text, buttons);
   }
@@ -220,6 +246,7 @@ export class Bot {
 
   async cron() {
     const sent = (await this.storage.get("sent")) || {};
+    const prices = (await this.storage.get("prices")) || {};
     let changed = false, error = null;
     for (const key of this.watchList()) {
       const { service, country, hours } = Bot.parseKey(key);
@@ -230,15 +257,25 @@ export class Bot {
         error = e;
         continue;
       }
+      const price = offer && Number.isFinite(offer[0]) ? offer[0] : null;
+      const old = prices[key] ?? null;
       if (!this.available(offer)) {
         if (sent[key]) { sent[key] = null; changed = true; }
       } else if (!sent[key]) {
         await this.alert(key, offer);
         sent[key] = this.now();
         changed = true;
+      } else if (old !== null && price !== null && price !== old) {
+        // Ήδη διαθέσιμο, αλλά άλλαξε η τιμή: νέα ειδοποίηση με την αλλαγή.
+        await this.alert(key, offer, false, "💲 Αλλαγή τιμής στο HeroSMS!", old);
       }
+      // Η τιμή αποθηκεύεται πάντα (και χωρίς διαθέσιμους), για να συγκρίνεται την επόμενη φορά.
+      if (price !== null && price !== old) { prices[key] = price; changed = true; }
     }
-    if (changed) await this.storage.put("sent", sent);
+    if (changed) {
+      await this.storage.put("sent", sent);
+      await this.storage.put("prices", prices);
+    }
     await this.trackErrors(error);
   }
 
@@ -312,7 +349,9 @@ export class Bot {
         "/clean – μόνο οι αριθμοί (69xxxxxxxx), ένας ανά γραμμή\n" +
         "/complete 350-400 – Complete activation στις θέσεις της λίστας (με επιβεβαίωση)\n" +
         `/scan – ποιοι αριθμοί έλαβαν SMS από ${DEFAULT_SENDER} (ή /scan ΑΠΟΣΤΟΛΕΑΣ)\n` +
-        "/balance – υπόλοιπο\n/demo – δοκιμή με εικονικές αγορές", null, { reply_markup: NO_KEYBOARD });
+        "/balance – υπόλοιπο\n/demo – δοκιμή με εικονικές αγορές (/demo 0.60: με άλλη τιμή)\n\n" +
+        `Ειδοποίηση έρχεται όταν βγουν διαθέσιμοι και σε κάθε αλλαγή τιμής. Πάνω από $${this.priceWarnLimit().toFixed(2)} ανά αριθμό: ⚠️ προειδοποίηση.`,
+        null, { reply_markup: NO_KEYBOARD });
     }
     const [cmd, ...args] = text.split(/\s+/);
     const command = cmd.toLowerCase().replace(/@.*$/, ""); // π.χ. /list@Kitsos_HeroSMS_bot
@@ -322,9 +361,11 @@ export class Bot {
     if (command === "/clean" || text === CLEAN_TEXT) return this.startReport("clean");
     if (command === "/scan") return this.startReport("scan", args.join(" ") || this.env.SCAN_SENDER || DEFAULT_SENDER);
     if (text === "/balance") return this.send(`💰 Υπόλοιπο HeroSMS: $${(await this.getBalance()).toFixed(2)}`);
-    if (text === "/demo") {
+    if (command === "/demo") {
+      // «/demo 0.60»: εικονική ειδοποίηση με άλλη τιμή (π.χ. για να δεις την προειδοποίηση).
       const key = this.watchList()[0];
-      return this.alert(key, DEMO_OFFER, true);
+      const p = Number(String(args[0] || "").replace(",", "."));
+      return this.alert(key, args[0] && p > 0 ? [p, DEMO_OFFER[1]] : DEMO_OFFER, true);
     }
     const ask = await this.storage.get("ask");
     if (ask && /^\d+$/.test(text) && Number(text) > 0 && this.now() / 1000 - ask.at < ASK_TTL) {
@@ -345,6 +386,7 @@ export class Bot {
         await this.send(`⚠️ Σφάλμα στον έλεγχο: ${e.message}\n${await this.label(key)}`);
         continue;
       }
+      if (offer) await this.rememberPrice(key, offer[0]); // να μη στείλει μετά ο cron «αλλαγή τιμής» για ό,τι είδες ήδη
       if (this.available(offer)) {
         await this.alert(key, offer, false, "🔍 Υπάρχουν διαθέσιμοι!");
         sent[key] = this.now(); // να μην ξαναστείλει ο αυτόματος έλεγχος την ίδια ειδοποίηση
@@ -377,7 +419,7 @@ export class Bot {
     if (limit && n > limit) { notes.push(`Όριο MAX_BUY: ${limit}.`); n = limit; }
     if (n <= 0) return this.send(`💸 Δεν φτάνει το υπόλοιπο ($${balance.toFixed(2)}) ούτε για έναν αριθμό ($${price}).`);
     const d = demo ? "|d" : "";
-    const text = (demo ? "🧪 DEMO – η αγορά θα είναι εικονική\n" : "") +
+    const text = this.priceWarning(price) + (demo ? "🧪 DEMO – η αγορά θα είναι εικονική\n" : "") +
       `🛒 Αγορά ${n} αριθμών\n${await this.label(key)}\n` +
       `Τιμή: ~$${price} / αριθμό → σύνολο ~$${(price * n).toFixed(2)}\n` +
       `Υπόλοιπο: $${balance.toFixed(2)}\n` + (notes.length ? notes.join("\n") + "\n" : "") +
@@ -687,6 +729,7 @@ export class Bot {
     } catch {
       return;
     }
+    if (rest && !job.demo) await this.rememberPrice(job.key, rest[0]);
     if (rest && rest[1] > 0) {
       await this.alert(job.key, rest, job.demo, `📦 Απομένουν ${rest[1]} διαθέσιμοι – θέλεις κι άλλους;`);
     } else {

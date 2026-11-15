@@ -88,6 +88,68 @@ test("cron: ειδοποίηση με κουμπιά, μία φορά", async ()
   assert.deepEqual(w.buttons(w.last()), [`b|${KEY}|1`, `b|${KEY}|all`, `a|${KEY}`]);
 });
 
+test("αλλαγή τιμής: ειδοποίηση με παλιά → νέα, μία φορά ανά αλλαγή", async () => {
+  const w = world();
+  await w.bot.cron();
+  assert.equal(w.sent.length, 1);
+  assert.doesNotMatch(w.sent[0].text, /ΠΡΟΣΟΧΗ/, "$0.13: χωρίς προειδοποίηση");
+  await w.bot.cron();
+  assert.equal(w.sent.length, 1, "ίδια τιμή: τίποτα");
+  w.offer = [0.2, 300]; await w.bot.cron();
+  assert.equal(w.sent.length, 2);
+  assert.match(w.last().text, /Αλλαγή τιμής/);
+  assert.match(w.last().text, /Τιμή: \$0\.13 → \$0\.2 📈 ανέβηκε/);
+  assert.deepEqual(w.buttons(w.last()), [`b|${KEY}|1`, `b|${KEY}|5`, `b|${KEY}|10`, `b|${KEY}|all`, `a|${KEY}`]);
+  w.offer = [0.2, 250]; await w.bot.cron();
+  assert.equal(w.sent.length, 2, "αλλαγή μόνο ποσότητας: τίποτα");
+  w.offer = [0.15, 250]; await w.bot.cron();
+  assert.match(w.last().text, /\$0\.2 → \$0\.15 📉 έπεσε/);
+  // Χωρίς διαθέσιμους η τιμή απλώς καταγράφεται· όταν ξαναβγούν, έρχεται η κανονική ειδοποίηση.
+  w.offer = [0.3, 0]; await w.bot.cron();
+  assert.equal(w.sent.length, 3);
+  w.offer = [0.3, 10]; await w.bot.cron();
+  assert.equal(w.sent.length, 4);
+  assert.match(w.last().text, /Διαθέσιμο στο HeroSMS/);
+  assert.doesNotMatch(w.last().text, /Αλλαγή τιμής/);
+});
+
+test("αλλαγή τιμής: μετά το /check και την αγορά δεν ξαναστέλνει την ίδια τιμή", async () => {
+  const w = world();
+  await w.bot.cron();
+  w.offer = [0.2, 300];
+  await w.type("/check");
+  const n = w.sent.length;
+  await w.bot.cron();
+  assert.equal(w.sent.length, n, "την τιμή την είδες ήδη στο /check");
+  await w.press(`b|${KEY}|1`); await w.press(`c|${KEY}|1`); await w.runAlarms();
+  const m = w.sent.length;
+  await w.bot.cron();
+  assert.equal(w.sent.length, m);
+});
+
+test("τιμή πάνω από $0.50: προειδοποίηση στην κορυφή", async () => {
+  const w = world({ offer: [0.55, 40] });
+  await w.bot.cron();
+  assert.match(w.sent[0].text, /^⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – \$0\.55 ανά αριθμό \(πάνω από \$0\.50\)/);
+  w.offer = [0.6, 40]; await w.bot.cron();
+  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ/);
+  assert.match(w.last().text, /\$0\.55 → \$0\.6/);
+  w.offer = [0.5, 40]; await w.bot.cron();
+  assert.doesNotMatch(w.last().text, /ΠΡΟΣΟΧΗ/, "ακριβώς $0.50: όχι");
+  w.offer = [0.51, 40];
+  await w.press(`b|${KEY}|5`);
+  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ/, "και στην επιβεβαίωση αγοράς");
+  assert.match(w.last().text, /Αγορά 5 αριθμών/);
+  await w.type("/demo 0.70");
+  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – \$0\.7 /);
+  assert.match(w.last().text, /DEMO/);
+  await w.type("/demo");
+  assert.doesNotMatch(w.last().text, /ΠΡΟΣΟΧΗ/);
+  const w2 = world({ offer: [0.4, 5], env: { PRICE_WARN: "0.30" } });
+  await w2.bot.cron();
+  assert.match(w2.sent[0].text, /πάνω από \$0\.30/, "όριο από τη ρύθμιση PRICE_WARN");
+});
+
 test("αγορά 5: επιβεβαίωση, αγορά, ερώτηση για τους υπόλοιπους", async () => {
   const w = world();
   await w.press(`b|${KEY}|5`);
