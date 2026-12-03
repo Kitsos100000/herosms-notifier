@@ -22,4 +22,5 @@ MAX_PRICE = ""         # ειδοποίηση μόνο αν η τιμή είνα
 OVERVIEW = "0,24,72,168,336,720"   # διάρκειες στη σύνοψη /all, σε ώρες (0 = 20 λεπτά)
 PRICE_WARN = "0.50"    # $ ανά αριθμό: πάνω από αυτό, ⚠️ προειδοποίηση στην κορυφή του μηνύματος
 
-# Secrets (δεν μπαίνουν εδώ): HERO_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, WEBHOOK_SECRET
+# Secrets (δεν μπαίνουν εδώ): HERO_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, WEBHOOK_SECRET, PROVIDERS
+# PROVIDERS = JSON με τους άλλους παρόχους: [{"id","name","base","key","cur":"$"|"₽","rate":ισοτιμία σε $,"maxOpen"}]

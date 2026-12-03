@@ -24,7 +24,9 @@ export const DEMO_OFFER = [0.13, 300];
 const DEFAULT_OVERVIEW = "0,24,72,168,336,720";
 const DEFAULT_PRICE_WARN = 0.5;
 const LIVE_EVERY_MS = 5000;   // live SMS 20 λεπτών: κάθε πόσο ρωτά το HeroSMS
-const LIVE_BUDGET = 30;       // κλήσεις ανά γύρο live (μαζί με τα μηνύματα Telegram), κάτω από το όριο 50 // $ ανά αριθμό: πάνω από αυτό, προειδοποίηση στην κορυφή του μηνύματος (ρύθμιση PRICE_WARN)
+const LIVE_BUDGET = 30;       // κλήσεις ανά γύρο live (μαζί με τα μηνύματα Telegram), κάτω από το όριο 50
+const SHORT_MS = 20 * 60 * 1000; // διάρκεια αριθμού 20 λεπτών στους άλλους παρόχους
+const UA = { "User-Agent": "herosms-notifier/1.0" };
 
 export class HeroError extends Error {
   constructor(title, details = "") {
@@ -47,31 +49,147 @@ export class Bot {
     return String(this.env.HERO_BASE || DEFAULT_HERO_BASE).replace(/\/+$/, "");
   }
 
-  /** Περιμένει ώστε δύο αιτήσεις προς το HeroSMS να απέχουν τουλάχιστον HERO_GAP_MS. */
-  async pace() {
-    const wait = (this.lastHero || 0) + HERO_GAP_MS - Date.now();
+  /** Περιμένει ώστε δύο αιτήσεις προς τον ίδιο πάροχο να απέχουν τουλάχιστον HERO_GAP_MS. */
+  async pace(id = "hero") {
+    this.lastCall ||= {};
+    const wait = (this.lastCall[id] || 0) + HERO_GAP_MS - Date.now();
     if (wait > 0 && !this.env.NO_PACING) await new Promise(res => setTimeout(res, wait));
-    this.lastHero = Date.now();
+    this.lastCall[id] = Date.now();
   }
 
-  async hero(action, params = {}) {
-    await this.pace();
-    const q = new URLSearchParams({ action, api_key: this.env.HERO_API_KEY, ...params });
-    const r = await this.fetch(`${this.heroBase()}/stubs/handler_api.php?${q}`, { headers: { "User-Agent": "herosms-notifier/1.0" } });
+  hero(action, params = {}) {
+    return this.api({ id: "hero", base: `${this.heroBase()}/stubs/handler_api.php`, key: this.env.HERO_API_KEY }, action, params);
+  }
+
+  /** Κλήση στο κοινό API τύπου SMS-Activate (HeroSMS και όλοι οι άλλοι πάροχοι). */
+  async api(p, action, params = {}) {
+    await this.pace(p.id);
+    const q = new URLSearchParams({ action, api_key: p.key, ...params });
+    const r = await this.fetch(`${p.base}?${q}`, { headers: UA });
     const body = (await r.text()).trim();
     let data;
     try {
       data = JSON.parse(body);
     } catch {
       if (body.startsWith("<")) throw new HeroError(`HTTP_${r.status}`, htmlHint(body, r));
-      if (!r.ok || /^(BAD_|NO_|ERROR|WRONG_)/.test(body)) throw new HeroError(body.slice(0, 100) || `HTTP_${r.status}`);
-      return body; // π.χ. "ACCESS_BALANCE:16.09"
+      if (!r.ok || /^(BAD_|NO_|ERROR|WRONG_|BANNED|ACCOUNT_)/.test(body)) throw new HeroError(body.slice(0, 100) || `HTTP_${r.status}`);
+      return body; // π.χ. "ACCESS_BALANCE:16.09", "ACCESS_NUMBER:1:3069…", "STATUS_OK:1234"
     }
     if (data && typeof data === "object" && "title" in data && "details" in data) {
       throw new HeroError(data.title, data.details);
     }
     if (!r.ok) throw new HeroError(`HTTP_${r.status}`);
     return data;
+  }
+
+  // ------------------------------------------------------------ πάροχοι
+  // Το HeroSMS είναι ο βασικός (κλειδιά χωρίς πρόθεμα, π.χ. "ot:129:168").
+  // Οι άλλοι έρχονται από το secret PROVIDERS (JSON) και έχουν κλειδιά "id/ot:129:" (μόνο 20 λεπτά).
+
+  providers() {
+    if (this._providers) return this._providers;
+    let list;
+    try { list = JSON.parse(this.env.PROVIDERS || "[]"); } catch { list = []; }
+    this._providers = (Array.isArray(list) ? list : [])
+      .filter(p => p && /^[a-z0-9]{1,12}$/i.test(String(p.id)) && p.id !== "hero" && p.base && p.key && p.enabled !== false)
+      .map(p => {
+        const cur = p.cur ?? "$";
+        return {
+          id: String(p.id), name: String(p.name || p.id), base: String(p.base).replace(/\/+$/, ""), key: String(p.key),
+          cur, rate: Number(p.rate) > 0 ? Number(p.rate) : cur === "$" ? 1 : null,
+          service: p.service ?? null, country: p.country ?? null,
+          maxOpen: Number(p.maxOpen) > 0 ? Number(p.maxOpen) : null, site: p.site || siteOf(p.base),
+        };
+      });
+    return this._providers;
+  }
+
+  provider(id) {
+    return id ? this.providers().find(p => p.id === id) || null : null;
+  }
+
+  provName(id) {
+    return id ? (this.provider(id)?.name || id) : "HeroSMS";
+  }
+
+  multi() {
+    return this.providers().length > 0;
+  }
+
+  /** Ο πάροχος ενός κλειδιού (σφάλμα αν δεν υπάρχει πια στις ρυθμίσεις). */
+  providerOf(prov) {
+    const p = this.provider(prov);
+    if (!p) throw new HeroError("UNKNOWN_PROVIDER", prov);
+    return p;
+  }
+
+  /** Ποσό στο νόμισμα του παρόχου: $0.15, 49₽ */
+  money(prov, x) {
+    const cur = prov ? (this.provider(prov)?.cur ?? "$") : "$";
+    const v = typeof x === "string" ? x : String(Number(x));
+    return cur === "$" ? `$${v}` : `${v}${cur}`;
+  }
+
+  /** Τιμή σε $ για σύγκριση/προειδοποίηση (null αν δεν ξέρουμε την ισοτιμία). */
+  usdOf(key, price) {
+    const { prov } = Bot.parseKey(key);
+    if (!prov) return Number(price);
+    const rate = this.provider(prov)?.rate;
+    return rate ? Number(price) * rate : null;
+  }
+
+  /** «$0.15» ή «49₽ (≈$0.61)» */
+  priceStr(key, price) {
+    const { prov } = Bot.parseKey(key);
+    if (!prov) return `$${price}`;
+    const s = this.money(prov, price);
+    const u = this.usdOf(key, price);
+    return this.provider(prov)?.cur === "$" || u == null ? s : `${s} (≈$${round3(u)})`;
+  }
+
+  /** Διεύθυνση του παρόχου για το μήνυμα ειδοποίησης. */
+  siteFor(key) {
+    const { prov } = Bot.parseKey(key);
+    return prov ? (this.provider(prov)?.site || "") : this.heroBase();
+  }
+
+  /** [τιμή, ποσότητα] ή null, για οποιοδήποτε κλειδί/πάροχο. */
+  async offerFor(key) {
+    const { prov, service, country, hours } = Bot.parseKey(key);
+    if (!prov) return this.getOffer(service, country, hours);
+    const p = this.providerOf(prov);
+    if (hours) throw new HeroError("NO_RENT", p.name);
+    const s = p.service || service, c = p.country || country;
+    return parseOffer(await this.api(p, "getPrices", { service: s, country: c }), s, c);
+  }
+
+  /** Υπόλοιπο στο νόμισμα του παρόχου. */
+  async balanceFor(prov) {
+    if (!prov) return this.getBalance();
+    const d = await this.api(this.providerOf(prov), "getBalance");
+    const n = Number(String(d).replace(/^ACCESS_BALANCE:/, ""));
+    if (!Number.isFinite(n)) throw new HeroError("UNEXPECTED_RESPONSE", String(d).slice(0, 60));
+    return n;
+  }
+
+  /** Αγορά ενός αριθμού. Άλλοι πάροχοι: getNumber (20 λεπτά). Ποτέ ακύρωση. */
+  async buyFor(key) {
+    const { prov, service, country, hours } = Bot.parseKey(key);
+    if (!prov) return this.buyOne(service, country, hours);
+    const p = this.providerOf(prov);
+    if (hours) throw new HeroError("NO_RENT", p.name);
+    let d;
+    try {
+      d = await this.api(p, "getNumber", { service: p.service || service, country: p.country || country });
+    } catch (e) {
+      if (p.maxOpen && /NO_BALANCE/.test(e.message)) {
+        e.message += ` (ή γέμισαν οι ${p.maxOpen} ανοιχτοί αριθμοί που επιτρέπει το ${p.name})`;
+      }
+      throw e;
+    }
+    const m = /^ACCESS_NUMBER:([^:]+):\+?(\d+)/.exec(String(d));
+    if (!m) throw new HeroError("UNEXPECTED_RESPONSE", String(typeof d === "string" ? d : JSON.stringify(d)).slice(0, 80));
+    return { number: m[2], id: m[1], cost: null, end: new Date(this.now() + SHORT_MS).toISOString(), prov };
   }
 
   /** Νέο API του HeroSMS (/api/v1): λίστα αριθμών, SMS, ολοκλήρωση. Τα σφάλματα έχουν .status (HTTP). */
@@ -140,24 +258,27 @@ export class Bot {
 
   watchList() {
     return String(this.env.WATCH || "").split(",").map(s => s.trim()).filter(Boolean).map(item => {
-      const [service, country, hours] = item.split(":").map(s => s.trim());
-      return `${service}:${Number(country)}:${hours ? Number(hours) : ""}`;
+      const { prov, service, country, hours } = Bot.parseKey(item.replace(/\s+/g, ""));
+      return Bot.keyFor(service, country, hours, prov);
     });
   }
 
+  /** 'ot:129:168' -> HeroSMS 7 ημέρες· 'smsman/ot:129:' -> SMS-Man 20 λεπτά */
   static parseKey(key) {
-    const [service, country, hours] = key.split(":");
-    return { service, country: Number(country), hours: hours ? Number(hours) : null };
+    const s = String(key);
+    const slash = s.indexOf("/");
+    const [service, country, hours] = s.slice(slash + 1).split(":");
+    return { prov: slash > 0 ? s.slice(0, slash) : null, service, country: Number(country), hours: hours ? Number(hours) : null };
   }
 
-  /** ('ot', 129, 0) -> 'ot:129:' (20 λεπτά), ('ot', 129, 168) -> 'ot:129:168' */
-  static keyFor(service, country, hours) {
-    return `${service}:${Number(country)}:${hours ? Number(hours) : ""}`;
+  /** ('ot', 129, 0) -> 'ot:129:' (20 λεπτά), ('ot', 129, 168) -> 'ot:129:168', (…, 'smsman') -> 'smsman/ot:129:' */
+  static keyFor(service, country, hours, prov = null) {
+    return `${prov ? `${prov}/` : ""}${service}:${Number(country)}:${hours ? Number(hours) : ""}`;
   }
 
-  /** Υπηρεσία/χώρα αναφοράς: το πρώτο του WATCH (π.χ. Any other – Greece – 7 days). */
+  /** Υπηρεσία/χώρα αναφοράς: το πρώτο του WATCH στο HeroSMS (π.χ. Any other – Greece – 7 days). */
   baseKey() {
-    return this.watchList()[0] || "ot:129:168";
+    return this.watchList().find(k => !Bot.parseKey(k).prov) || "ot:129:168";
   }
 
   /** Ποιες κατηγορίες στέλνουν ειδοποίηση: όπως τις όρισες στο /alerts, αλλιώς το WATCH. */
@@ -166,14 +287,33 @@ export class Bot {
     return Array.isArray(saved) ? saved : this.watchList();
   }
 
-  /** Όλες οι κατηγορίες (διάρκειες) της υπηρεσίας/χώρας αναφοράς. */
+  /**
+   * Όλες οι κατηγορίες: οι διάρκειες του HeroSMS και τα 20 λεπτά κάθε άλλου παρόχου.
+   * name: όνομα για κείμενα (π.χ. «7 ημέρες» ή, με πολλούς παρόχους, «HeroSMS · 7 ημέρες»).
+   */
   categoryKeys() {
     const { service, country } = Bot.parseKey(this.baseKey());
-    return this.overviewHours().map(h => ({ hours: h, key: Bot.keyFor(service, country, h) }));
+    const multi = this.multi();
+    const cats = [
+      ...this.overviewHours().map(h => ({ prov: null, hours: h, key: Bot.keyFor(service, country, h) })),
+      ...this.providers().map(p => ({ prov: p.id, hours: 0, key: Bot.keyFor(service, country, 0, p.id) })),
+    ];
+    return cats.map(c => ({ ...c, pname: this.provName(c.prov), name: multi ? `${this.provName(c.prov)} · ${periodGr(c.hours)}` : periodGr(c.hours) }));
+  }
+
+  /** Κατηγορία από κουμπί: το κλειδί της ή (παλιά κουμπιά) οι ώρες στο HeroSMS. */
+  findCategory(arg) {
+    const cats = this.categoryKeys();
+    return cats.find(c => c.key === arg) || cats.find(c => !c.prov && String(c.hours) === String(arg)) || null;
   }
 
   /** 'ot:129:168' -> 'Any other – Greece – 7 days' (τα ονόματα κρατιούνται στη μνήμη του bot) */
   async label(key) {
+    const { prov } = Bot.parseKey(key);
+    if (prov) {
+      const k = Bot.parseKey(key);
+      return `${this.provName(prov)} · ${await this.label(Bot.keyFor(k.service, k.country, k.hours))}`;
+    }
     const labels = (await this.storage.get("labels")) || {};
     if (labels[key]) return labels[key];
     const { service, country, hours } = Bot.parseKey(key);
@@ -252,10 +392,17 @@ export class Bot {
   }
 
   /** Γραμμή προειδοποίησης για την κορυφή του μηνύματος, όταν η τιμή ανά αριθμό ξεπερνά το όριο. */
-  priceWarning(price, limit) {
-    return limit != null && price > limit
-      ? `⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – $${price} ανά αριθμό (πάνω από $${usd(limit)}) ⚠️⚠️\n\n`
+  priceWarning(price, limit, key = "") {
+    return this.isExpensive(key, price, limit)
+      ? `⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – ${this.priceStr(key, price)} ανά αριθμό (πάνω από $${usd(limit)}) ⚠️⚠️\n\n`
       : "";
+  }
+
+  /** Τα όρια είναι πάντα σε $: η τιμή άλλου νομίσματος μετατρέπεται με την ισοτιμία του παρόχου. */
+  isExpensive(key, price, limit) {
+    if (limit == null || price == null) return false;
+    const u = this.usdOf(key, price);
+    return u != null && u > limit;
   }
 
   /** Θυμάται την τελευταία τιμή που είδε, ώστε ο αυτόματος έλεγχος να καταλαβαίνει την αλλαγή. */
@@ -276,18 +423,17 @@ export class Bot {
    * Πόσοι αριθμοί υπάρχουν (και τιμή) για την ίδια υπηρεσία/χώρα σε κάθε διάρκεια. Μόνο ανάγνωση.
    * known: προσφορές που διαβάστηκαν ήδη σε αυτή την εκτέλεση (key -> [τιμή, ποσότητα] | null | Error), για λιγότερες κλήσεις.
    */
-  async overviewData(key, known = new Map()) {
-    const { service, country } = Bot.parseKey(key);
-    const name = (await this.label(key)).split(" – ").slice(0, 2).join(" – ");
+  async overviewData(key = this.baseKey(), known = new Map()) {
+    const name = (await this.label(Bot.parseKey(key).prov ? this.baseKey() : key)).split(" – ").slice(0, 2).join(" – ");
     const watched = new Set(await this.watchKeys());
     const warn = await this.warnMap();
     const items = [];
-    for (const h of this.overviewHours()) {
-      const k = Bot.keyFor(service, country, h);
+    for (const c of this.categoryKeys()) {
+      const k = c.key;
       let o = known.get(k);
       if (!known.has(k)) {
         try {
-          o = await this.getOffer(service, country, h || null);
+          o = await this.offerFor(k);
         } catch (e) {
           o = e;
         }
@@ -297,12 +443,15 @@ export class Bot {
       const offer = error ? null : o;
       const limit = this.warnLimit(k, warn);
       items.push({
-        hours: h, key: k, offer, error, limit, watched: watched.has(k),
+        ...c, offer, error, limit, watched: watched.has(k),
         available: !!offer && offer[1] > 0,
-        expensive: !!offer && limit != null && offer[0] > limit,
+        expensive: !!offer && this.isExpensive(k, offer[0], limit),
+        price: offer ? this.priceStr(k, offer[0]) : null,
+        money: offer ? (c.prov ? this.money(c.prov, offer[0]) : `$${offer[0]}`) : null,
+        usd: offer ? this.usdOf(k, offer[0]) : null,
       });
     }
-    return { name, items };
+    return { name, items, multi: this.multi() };
   }
 
   /** Η σύνοψη σε μορφή εύκολη στο μάτι: διαθέσιμα, χωρίς αριθμούς, ειδοποιήσεις. */
@@ -310,21 +459,41 @@ export class Bot {
     return Bot.overviewText(await this.overviewData(key, known));
   }
 
-  static overviewText({ name, items }) {
+  static overviewText({ name, items, multi }) {
     const avail = items.filter(i => i.available);
     const empty = items.filter(i => !i.error && !i.available);
     const failed = items.filter(i => i.error);
     const watched = items.filter(i => i.watched);
     const parts = [`📊 ${name}`];
-    parts.push(avail.length
-      ? "🟢 Διαθέσιμοι τώρα\n" + avail.map(i =>
-        `• ${periodGr(i.hours)} — ${i.offer[1]} αριθμοί · $${i.offer[0]}${i.expensive ? " ⚠️" : ""}`).join("\n")
-      : "🔴 Κανένας διαθέσιμος αριθμός τώρα");
-    if (empty.length && avail.length) parts.push(`⚪ Χωρίς αριθμούς: ${empty.map(i => periodGr(i.hours)).join(", ")}`);
-    if (failed.length) {
-      parts.push(`⚠️ Δεν απάντησε: ${failed.map(i => `${periodGr(i.hours)} (${i.error.title || i.error.message})`).join(", ")}`);
+    const line = i => `• ${periodGr(i.hours)} — ${i.offer[1]} αριθμοί · ${i.price}${i.expensive ? " ⚠️" : ""}`;
+    let availText = "";
+    if (multi) {
+      // Ομαδοποίηση ανά πάροχο, με τη σειρά που εμφανίζονται.
+      const groups = [];
+      for (const i of avail) {
+        const g = groups.find(x => x.pname === i.pname);
+        if (g) g.items.push(i); else groups.push({ pname: i.pname, items: [i] });
+      }
+      availText = groups.map(g => `${g.pname}\n${g.items.map(line).join("\n")}`).join("\n");
+    } else {
+      availText = avail.map(line).join("\n");
     }
-    const notes = [`🔔 Ειδοποίηση για: ${watched.length ? watched.map(i => periodGr(i.hours)).join(", ") : "καμία"} (/alerts)`];
+    parts.push(avail.length ? `🟢 Διαθέσιμοι τώρα\n${availText}` : "🔴 Κανένας διαθέσιμος αριθμός τώρα");
+    if (empty.length && avail.length) {
+      let list;
+      if (multi) { // «HeroSMS: 1 ημέρα, 14 ημέρες · 5sim: 20 λεπτά»
+        const by = new Map();
+        for (const i of empty) by.set(i.pname, [...(by.get(i.pname) || []), periodGr(i.hours)]);
+        list = [...by].map(([p, hs]) => `${p}: ${hs.join(", ")}`).join(" · ");
+      } else {
+        list = empty.map(i => i.name).join(", ");
+      }
+      parts.push(`⚪ Χωρίς αριθμούς: ${list}`);
+    }
+    if (failed.length) {
+      parts.push(`⚠️ Δεν απάντησε: ${failed.map(i => `${i.name} (${i.error.title || i.error.message})`).join(", ")}`);
+    }
+    const notes = [`🔔 Ειδοποίηση για: ${watched.length ? watched.map(i => i.name).join(", ") : "καμία"} (/alerts)`];
     const marked = avail.filter(i => i.expensive);
     if (marked.length) {
       const limits = [...new Set(marked.map(i => i.limit))];
@@ -341,25 +510,80 @@ export class Bot {
     let text = Bot.overviewText(data);
     if (buyable.length) text += "\n\n👇 Πάτα μια κατηγορία για να αγοράσεις";
     const rows = [];
-    for (let i = 0; i < buyable.length; i += 2) {
-      rows.push(buyable.slice(i, i + 2).map(it => ({
-        text: `🛒 ${periodGr(it.hours)} · $${it.offer[0]}${it.expensive ? " ⚠️" : ""}`, callback_data: `p|${it.key}`,
+    const per = data.multi ? 1 : 2; // με πολλούς παρόχους τα ονόματα είναι μεγαλύτερα: ένα κουμπί ανά γραμμή
+    for (let i = 0; i < buyable.length; i += per) {
+      rows.push(buyable.slice(i, i + per).map(it => ({
+        text: `🛒 ${it.name} · ${it.money}${it.expensive ? " ⚠️" : ""}`, callback_data: `p|${it.key}`,
       })));
     }
-    rows.push([{ text: "🔄 Ανανέωση", callback_data: "o" }, { text: "⬅️ Μενού", callback_data: "m" }]);
+    rows.push(data.multi
+      ? [{ text: "🔄 Ανανέωση", callback_data: "o" }, { text: "📈 Σύγκριση", callback_data: "cmp" }, { text: "⬅️ Μενού", callback_data: "m" }]
+      : [{ text: "🔄 Ανανέωση", callback_data: "o" }, { text: "⬅️ Μενού", callback_data: "m" }]);
     return { text, rows, data };
+  }
+
+  /**
+   * «📈 Σύγκριση τιμών»: για κάθε κατηγορία (διάρκεια) όλοι οι πάροχοι, ο φθηνότερος πρώτος (σε $).
+   * Μόνο ανάγνωση. Κουμπί αγοράς για τον φθηνότερο κάθε κατηγορίας.
+   */
+  async compareMessage() {
+    const data = await this.overviewData();
+    const byHours = new Map();
+    for (const it of data.items) {
+      if (!byHours.has(it.hours)) byHours.set(it.hours, []);
+      byHours.get(it.hours).push(it);
+    }
+    const medals = ["🥇", "🥈", "🥉"];
+    const parts = [`📈 Σύγκριση τιμών – ${data.name}\nτιμή ανά αριθμό · ο φθηνότερος πρώτος`];
+    const rows = [];
+    let unknownRate = false;
+    const allEmpty = [];
+    for (const [h, its] of [...byHours].sort((a, b) => a[0] - b[0])) {
+      const avail = its.filter(i => i.available).sort((a, b) => (a.usd ?? Infinity) - (b.usd ?? Infinity));
+      if (!avail.length && !its.some(i => i.error)) { // καμία προσφορά πουθενά: μία γραμμή στο τέλος
+        allEmpty.push(periodGr(h));
+        continue;
+      }
+      const lines = avail.map((i, n) => {
+        if (i.usd == null) unknownRate = true;
+        return `${medals[n] || `${n + 1}.`} ${i.pname} — ${i.price} · ${i.offer[1]} αριθμοί${i.expensive ? " ⚠️" : ""}`;
+      });
+      if (!lines.length) lines.push("🔴 Κανένας διαθέσιμος");
+      const empty = its.filter(i => !i.error && !i.available).map(i => i.pname);
+      const failed = its.filter(i => i.error).map(i => `${i.pname} (${i.error.title || i.error.message})`);
+      if (empty.length) lines.push(`⚪ Χωρίς αριθμούς: ${empty.join(", ")}`);
+      if (failed.length) lines.push(`⚠️ Δεν απάντησε: ${failed.join(", ")}`);
+      const only = its.length === 1 ? ` (μόνο ${its[0].pname})` : "";
+      parts.push(`⏱ ${periodGr(h)}${only}\n${lines.join("\n")}`);
+      if (avail.length) {
+        const best = avail[0];
+        rows.push([{ text: `🛒 ${periodGr(h)}: ${best.pname} · ${best.money}${best.expensive ? " ⚠️" : ""}`, callback_data: `p|${best.key}` }]);
+      }
+    }
+    if (allEmpty.length) parts.push(`⚪ Χωρίς αριθμούς: ${allEmpty.join(", ")}`);
+    const notes = [];
+    if (data.items.some(i => i.available && i.expensive)) notes.push("⚠️ = τιμή πάνω από το όριό σου");
+    if (unknownRate) notes.push("Χωρίς ισοτιμία σε $: μπαίνει στο τέλος της σειράς.");
+    if (rows.length) notes.push("👇 Αγορά από τον φθηνότερο κάθε κατηγορίας");
+    if (notes.length) parts.push(notes.join("\n"));
+    rows.push([{ text: "🔄 Ανανέωση", callback_data: "cmp" }, { text: "🔍 Ανά πάροχο", callback_data: "o" }, { text: "⬅️ Μενού", callback_data: "m" }]);
+    return { text: parts.join("\n\n"), rows };
+  }
+
+  async showCompare(msg = null) {
+    const { text, rows } = await this.compareMessage();
+    return msg ? this.edit(msg, text, rows) : this.send(text, rows);
   }
 
   /** Πάτησες μια κατηγορία: δείχνει τι υπάρχει και ρωτά πόσους (μετά: επιβεβαίωση όπως πάντα). */
   async pickCategory(key) {
     const c = this.categoryKeys().find(x => x.key === key);
     if (!c) return; // μόνο κατηγορίες της λίστας
-    const { service, country, hours } = Bot.parseKey(key);
-    const offer = await this.getOffer(service, country, hours);
+    const offer = await this.offerFor(key);
     if (!this.available(offer)) return this.send(`😕 Δεν υπάρχουν πλέον διαθέσιμοι αριθμοί.\n${await this.label(key)}`);
     const [price, qty] = offer;
-    const warning = this.priceWarning(price, this.warnLimit(key, await this.warnMap()));
-    return this.send(`${warning}🛒 ${await this.label(key)}\nΔιαθέσιμοι: ${qty} αριθμοί · $${price} ο καθένας\n\nΠόσους θέλεις να αγοράσεις;`,
+    const warning = this.priceWarning(price, this.warnLimit(key, await this.warnMap()), key);
+    return this.send(`${warning}🛒 ${await this.label(key)}\nΔιαθέσιμοι: ${qty} αριθμοί · ${this.priceStr(key, price)} ο καθένας\n\nΠόσους θέλεις να αγοράσεις;`,
       Bot.buyButtons(key, qty, false));
   }
 
@@ -373,13 +597,14 @@ export class Bot {
   }
 
   /** oldPrice: αν δοθεί, το μήνυμα δείχνει την αλλαγή «παλιά → νέα». extra: κείμενο στο τέλος (π.χ. σύνοψη διαρκειών). */
-  async alert(key, offer, demo = false, title = "🔔 Διαθέσιμο στο HeroSMS!", oldPrice = null, extra = "") {
+  async alert(key, offer, demo = false, title = null, oldPrice = null, extra = "") {
     const [price, qty] = offer;
-    const head = this.priceWarning(price, this.warnLimit(key, await this.warnMap())) +
+    title ||= `🔔 Διαθέσιμο στο ${this.provName(Bot.parseKey(key).prov)}!`;
+    const head = this.priceWarning(price, this.warnLimit(key, await this.warnMap()), key) +
       (demo ? "🧪 DEMO – εικονική ειδοποίηση\n" : "");
-    const priceLine = oldPrice == null ? `Τιμή: $${price}`
-      : `Τιμή: $${oldPrice} → $${price} ${price > oldPrice ? "📈 ανέβηκε" : "📉 έπεσε"}`;
-    const text = `${head}${title}\n${await this.label(key)}\nΠοσότητα: ${qty} αριθμοί\n${priceLine}\n${this.heroBase()}${extra || ""}`;
+    const priceLine = oldPrice == null ? `Τιμή: ${this.priceStr(key, price)}`
+      : `Τιμή: ${this.priceStr(key, oldPrice)} → ${this.priceStr(key, price)} ${price > oldPrice ? "📈 ανέβηκε" : "📉 έπεσε"}`;
+    const text = `${head}${title}\n${await this.label(key)}\nΠοσότητα: ${qty} αριθμοί\n${priceLine}\n${this.siteFor(key)}${extra || ""}`;
     await this.send(text, Bot.buyButtons(key, qty, demo));
   }
 
@@ -391,14 +616,16 @@ export class Bot {
     const warn = await this.warnMap();
     const name = (await this.label(this.baseKey())).split(" – ").slice(0, 2).join(" – ");
     const lines = [], rows = [];
-    for (const { hours, key } of this.categoryKeys()) {
-      const on = watched.has(key);
-      const limit = this.warnLimit(key, warn);
+    for (const c of this.categoryKeys()) {
+      const on = watched.has(c.key);
+      const limit = this.warnLimit(c.key, warn);
       const lim = limit == null ? "χωρίς ⚠️" : `⚠️ πάνω από $${usd(limit)}`;
-      lines.push(`${on ? "✅" : "⬜"} ${periodGr(hours)} · ${lim}`);
+      lines.push(`${on ? "✅" : "⬜"} ${c.name} · ${lim}`);
+      // Κουμπιά HeroSMS με τις ώρες (όπως πριν), των άλλων παρόχων με το κλειδί.
+      const id = c.prov ? c.key : String(c.hours);
       rows.push([
-        { text: `${on ? "✅" : "⬜"} ${periodGr(hours)}`, callback_data: `w|${hours}` },
-        { text: limit == null ? "⚠️ —" : `⚠️ $${usd(limit)}`, callback_data: `l|${hours}` },
+        { text: `${on ? "✅" : "⬜"} ${c.name}`, callback_data: `w|${id}` },
+        { text: limit == null ? "⚠️ —" : `⚠️ $${usd(limit)}`, callback_data: `l|${id}` },
       ]);
     }
     rows.push([{ text: "🔔 Όλα", callback_data: "w|all" }, { text: "🔕 Κανένα", callback_data: "w|none" }]);
@@ -421,7 +648,7 @@ export class Bot {
     if (arg === "all") set = new Set(cats.map(c => c.key));
     else if (arg === "none") set = new Set();
     else {
-      const c = cats.find(x => String(x.hours) === arg);
+      const c = this.findCategory(arg);
       if (!c) return;
       if (set.has(c.key)) set.delete(c.key); else set.add(c.key);
     }
@@ -435,27 +662,35 @@ export class Bot {
     return this.showAlerts(msg);
   }
 
-  async askWarn(hours) {
-    const c = this.categoryKeys().find(x => String(x.hours) === String(hours));
+  async askWarn(arg) {
+    const c = this.findCategory(arg);
     if (!c) return;
     await this.storage.put("ask", { type: "warn", key: c.key, at: this.now() / 1000 });
     const now = this.warnLimit(c.key, await this.warnMap());
-    await this.send(`✏️ Όριο προειδοποίησης για ${periodGr(c.hours)} (τώρα: ${now == null ? "χωρίς" : `$${usd(now)}`})\n` +
+    const p = this.provider(c.prov);
+    const conv = p && p.cur !== "$"
+      ? (p.rate ? `\n(Οι τιμές του ${p.name} είναι σε ${p.cur}· συγκρίνονται σε $ με ισοτιμία 1${p.cur} ≈ $${p.rate}.)`
+        : `\n(Οι τιμές του ${p.name} είναι σε ${p.cur} χωρίς ισοτιμία σε $: η προειδοποίηση δεν ενεργοποιείται.)`)
+      : "";
+    await this.send(`✏️ Όριο προειδοποίησης για ${c.name} (τώρα: ${now == null ? "χωρίς" : `$${usd(now)}`})\n` +
       "Γράψε την τιμή σε $, π.χ. 0.50. Πάνω από αυτήν το μήνυμα θα έχει ⚠️ ΠΡΟΣΟΧΗ.\n" +
-      "Γράψε «όχι» για καμία προειδοποίηση.", null, { reply_markup: { force_reply: true } });
+      "Γράψε «όχι» για καμία προειδοποίηση." + conv, null, { reply_markup: { force_reply: true } });
   }
 
-  /** «/warn 7 0.60», «/warn 20λ 0.20», «/warn όλα 0.50», «/warn 3 όχι». Χωρίς ορίσματα: δείχνει τις ρυθμίσεις. */
+  /** «/warn 7 0.60», «/warn 20λ 0.20», «/warn όλα 0.50», «/warn 3 όχι», «/warn smsman 0.60». Χωρίς ορίσματα: δείχνει τις ρυθμίσεις. */
   async warnCommand(args) {
     if (!args.length) return this.showAlerts();
     const cats = this.categoryKeys();
     const which = parseDuration(args[0]);
-    const targets = which === "all" ? cats : cats.filter(c => c.hours === which);
+    const tok = String(args[0]).toLowerCase();
+    const byProv = cats.filter(c => c.prov && (c.prov.toLowerCase() === tok || c.pname.toLowerCase() === tok));
+    const targets = which === "all" ? cats : byProv.length ? byProv : cats.filter(c => !c.prov && c.hours === which);
     const value = parseLimit(args.slice(1).join(" "));
     if (!targets.length || value.error) {
       return this.send("Γράψε π.χ.\n/warn 7 0.60 – 7 ημέρες, ⚠️ πάνω από $0.60\n/warn 20λ 0.20 – 20 λεπτά\n" +
-        "/warn όλα 0.50 – όλες οι διάρκειες\n/warn 3 όχι – 3 ημέρες χωρίς προειδοποίηση\n" +
-        `Διάρκειες: ${cats.map(c => periodGr(c.hours)).join(", ")}`);
+        "/warn όλα 0.50 – όλες οι κατηγορίες\n/warn 3 όχι – 3 ημέρες χωρίς προειδοποίηση\n" +
+        (this.multi() ? `/warn ${this.providers()[0].id} 0.60 – άλλος πάροχος (${this.providers().map(p => p.id).join(", ")})\n` : "") +
+        `Διάρκειες: ${cats.filter(c => !c.prov).map(c => periodGr(c.hours)).join(", ")}`);
     }
     await this.setWarn(targets.map(c => c.key), value.value);
     return this.showAlerts();
@@ -475,8 +710,11 @@ export class Bot {
       out.offers = {};
       out.watch = await this.watchKeys();
       for (const key of out.watch) {
-        const { service, country, hours } = Bot.parseKey(key);
-        out.offers[key] = await this.getOffer(service, country, hours);
+        try { out.offers[key] = await this.offerFor(key); } catch (e) { out.offers[key] = `σφάλμα: ${e.message}`; }
+      }
+      out.providers = {};
+      for (const p of this.providers()) {
+        try { out.providers[p.id] = await this.balanceFor(p.id); } catch (e) { out.providers[p.id] = `σφάλμα: ${e.message}`; }
       }
       out.ok = true;
     } catch (e) {
@@ -494,11 +732,13 @@ export class Bot {
     let changed = false, error = null;
     const known = new Map(), pending = [];
     for (const key of await this.watchKeys()) {
-      const { service, country, hours } = Bot.parseKey(key);
+      const prov = Bot.parseKey(key).prov;
+      if (prov && !this.provider(prov)) continue; // πάροχος που αφαιρέθηκε από τις ρυθμίσεις
       let offer;
       try {
-        offer = await this.getOffer(service, country, hours);
+        offer = await this.offerFor(key);
       } catch (e) {
+        if (prov) e.message = `${this.provName(prov)}: ${e.message}`;
         error = e;
         known.set(key, e);
         continue;
@@ -514,7 +754,7 @@ export class Bot {
         changed = true;
       } else if (old !== null && price !== null && price !== old) {
         // Ήδη διαθέσιμο, αλλά άλλαξε η τιμή: νέα ειδοποίηση με την αλλαγή.
-        pending.push({ key, offer, title: "💲 Αλλαγή τιμής στο HeroSMS!", old });
+        pending.push({ key, offer, title: `💲 Αλλαγή τιμής στο ${this.provName(prov)}!`, old });
       }
       // Η τιμή αποθηκεύεται πάντα (και χωρίς διαθέσιμους), για να συγκρίνεται την επόμενη φορά.
       if (price !== null && price !== old) { prices[key] = price; changed = true; }
@@ -522,7 +762,7 @@ export class Bot {
     // Η σύνοψη όλων των διαρκειών μπαίνει μόνο στο τελευταίο μήνυμα, με όσα διαβάστηκαν ήδη.
     for (let i = 0; i < pending.length; i++) {
       const p = pending[i];
-      const extra = i === pending.length - 1 ? await this.overviewBlock(p.key, known) : "";
+      const extra = i === pending.length - 1 ? await this.overviewBlock(this.baseKey(), known) : "";
       await this.alert(p.key, p.offer, false, p.title, p.old, extra);
     }
     if (changed) {
@@ -539,11 +779,11 @@ export class Bot {
       console.log("σφάλμα ελέγχου:", error.message);
       await this.storage.put("errorStreak", streak + 1);
       if (streak + 1 === ERROR_ALERT_AFTER) {
-        await this.send(`⚠️ Ο έλεγχος HeroSMS αποτυγχάνει εδώ και ${ERROR_ALERT_AFTER} λεπτά:\n${error.message}`);
+        await this.send(`⚠️ Ο έλεγχος τιμών αποτυγχάνει εδώ και ${ERROR_ALERT_AFTER} λεπτά:\n${error.message}`);
       }
     } else if (streak) {
       await this.storage.put("errorStreak", 0);
-      if (streak >= ERROR_ALERT_AFTER) await this.send("✅ Ο έλεγχος HeroSMS λειτουργεί ξανά.");
+      if (streak >= ERROR_ALERT_AFTER) await this.send("✅ Ο έλεγχος τιμών λειτουργεί ξανά.");
     }
   }
 
@@ -583,6 +823,7 @@ export class Bot {
       }
       if (kind === "p") return this.pickCategory(key);
       if (kind === "o") return this.manualCheck(msg);
+      if (kind === "cmp") return this.showCompare(msg);
       if (kind === "al") return this.showAlerts(msg);
       if (kind === "m") return this.mainMenu(msg);
       if (kind === "n") return this.numbersMenu(msg);
@@ -638,7 +879,14 @@ export class Bot {
     if (command === "/list") return this.startReport("list");
     if (command === "/clean" || text === CLEAN_TEXT) return this.startReport("clean");
     if (command === "/scan") return this.startReport("scan", args.join(" ") || this.env.SCAN_SENDER || DEFAULT_SENDER);
-    if (text === "/balance") return this.send(`💰 Υπόλοιπο HeroSMS: $${(await this.getBalance()).toFixed(2)}`);
+    if (command === "/compare") {
+      await this.storage.delete("ask");
+      return this.showCompare();
+    }
+    if (command === "/balance") {
+      if (!this.multi()) return this.send(`💰 Υπόλοιπο HeroSMS: $${(await this.getBalance()).toFixed(2)}`);
+      return this.send(`💰 Υπόλοιπα\n${await this.balanceLines()}`);
+    }
     if (command === "/demo") {
       // «/demo 0.60»: εικονική ειδοποίηση με άλλη τιμή (π.χ. για να δεις την προειδοποίηση).
       const key = this.baseKey();
@@ -684,24 +932,45 @@ export class Bot {
 
   /** Αρχικό μενού: υπόλοιπο, ειδοποιήσεις, και τρία κουμπιά για όλα. */
   async mainMenu(msg = null) {
-    let bal = "—";
-    try { bal = `$${(await this.getBalance()).toFixed(2)}`; } catch (e) { bal = `— (${e.title || e.message})`; }
+    const multi = this.multi();
+    let bal;
+    if (multi) {
+      bal = `\n${await this.balanceLines()}`;
+    } else {
+      try { bal = ` $${(await this.getBalance()).toFixed(2)}`; } catch (e) { bal = ` — (${e.title || e.message})`; }
+    }
     const watched = new Set(await this.watchKeys());
-    const on = this.categoryKeys().filter(c => watched.has(c.key)).map(c => periodGr(c.hours));
+    const on = this.categoryKeys().filter(c => watched.has(c.key)).map(c => c.name);
     const live = await this.storage.get("live");
     const waiting = live ? live.items.filter(i => i.state === "wait").length : 0;
     const name = (await this.label(this.baseKey())).split(" – ").slice(0, 2).join(" – ");
-    const text = `🤖 HeroSMS – ${name}\n\n` +
-      `💰 Υπόλοιπο: ${bal}\n` +
+    const text = `🤖 ${multi ? "Αριθμοί SMS" : "HeroSMS"} – ${name}\n\n` +
+      `💰 ${multi ? "Υπόλοιπα" : "Υπόλοιπο"}:${bal}\n` +
       `🔔 Ειδοποίηση για: ${on.length ? on.join(", ") : "καμία"}` +
       (waiting ? `\n📲 Live: ${waiting} αριθμοί 20 λεπτών περιμένουν SMS` : "") +
       "\n\nΤι θέλεις να κάνεις;";
     const rows = [
-      [{ text: "🔍 Διαθέσιμοι & αγορά", callback_data: "o" }],
+      multi
+        ? [{ text: "🔍 Διαθέσιμοι & αγορά", callback_data: "o" }, { text: "📈 Σύγκριση τιμών", callback_data: "cmp" }]
+        : [{ text: "🔍 Διαθέσιμοι & αγορά", callback_data: "o" }],
       [{ text: "📱 Οι αριθμοί μου", callback_data: "n" }, { text: "🔔 Ειδοποιήσεις", callback_data: "al" }],
       [{ text: "❓ Βοήθεια", callback_data: "h" }],
     ];
     return msg ? this.edit(msg, text, rows) : this.send(text, rows);
+  }
+
+  /** «• HeroSMS: $52.09» για κάθε πάροχο (ένα σφάλμα δεν κρύβει τους υπόλοιπους). */
+  async balanceLines() {
+    const lines = [];
+    for (const prov of [null, ...this.providers().map(p => p.id)]) {
+      try {
+        const b = await this.balanceFor(prov);
+        lines.push(`• ${this.provName(prov)}: ${prov ? this.money(prov, b.toFixed(2)) : `$${b.toFixed(2)}`}`);
+      } catch (e) {
+        lines.push(`• ${this.provName(prov)}: — (${e.title || e.message})`);
+      }
+    }
+    return lines.join("\n");
   }
 
   /** Όλα όσα αφορούν τους αριθμούς που έχεις ήδη: λίστα, καθαρή λίστα, SMS, Complete activation. */
@@ -745,11 +1014,16 @@ export class Bot {
       "Γράφονται και με το χέρι:\n" +
       "/list · /clean · /scan [ΑΠΟΣΤΟΛΕΑΣ] · /complete 350-400 · /balance\n" +
       "/warn 7 0.60 · /warn όλα 0.50 · /warn 3 όχι\n" +
+      (this.multi() ? "/compare – σύγκριση τιμών όλων των παρόχων\n" : "") +
       "/demo – δοκιμή με εικονικές αγορές (/demo 0.60: με άλλη τιμή)\n\n" +
       "🔔 Ειδοποίηση έρχεται όταν βγουν διαθέσιμοι και σε κάθε αλλαγή τιμής, για όσες διάρκειες έχεις ✅. " +
       `Αν η τιμή ξεπερνά το όριο της διάρκειας (αρχικά $${usd(this.priceWarnLimit())}), το μήνυμα ξεκινά με ⚠️ ΠΡΟΣΟΧΗ.\n` +
       "📲 Αριθμοί 20 λεπτών: μετά την αγορά, κάθε SMS έρχεται live εδώ.\n" +
-      "Κάθε αγορά και κάθε Complete activation ζητά πάντα επιβεβαίωση.";
+      (this.multi()
+        ? `🏪 Πάροχοι: HeroSMS, ${this.providers().map(p => p.name).join(", ")}. Από τους άλλους παρόχους: αριθμοί 20 λεπτών. ` +
+          "Λίστα και Complete activation μόνο για HeroSMS.\n"
+        : "") +
+      "Κάθε αγορά και κάθε Complete activation ζητά πάντα επιβεβαίωση. Το bot δεν ακυρώνει ποτέ αριθμό.";
   }
 
   async askQuantity(key, demo) {
@@ -760,11 +1034,13 @@ export class Bot {
 
   /** Σύνοψη (πόσοι, κόστος, υπόλοιπο) με κουμπιά Επιβεβαίωση / Ακύρωση. */
   async prepare(key, wanted, demo) {
-    const { service, country, hours } = Bot.parseKey(key);
-    const offer = demo ? DEMO_OFFER : await this.getOffer(service, country, hours);
+    const { prov } = Bot.parseKey(key);
+    const p = prov ? this.providerOf(prov) : null;
+    const offer = demo ? DEMO_OFFER : await this.offerFor(key);
     if (!offer || offer[1] <= 0) return this.send(`😕 Δεν υπάρχουν πλέον διαθέσιμοι αριθμοί.\n${await this.label(key)}`);
     const [price, qty] = offer;
-    const balance = await this.getBalance();
+    const balance = await this.balanceFor(prov);
+    const m = x => (prov ? this.money(prov, x) : `$${x}`);
     const affordable = price > 0 ? Math.floor(balance / price) : qty;
     const limit = this.env.MAX_BUY ? Number(this.env.MAX_BUY) : null;
     let n = wanted === "all" ? qty : Math.min(Number(wanted), qty);
@@ -772,12 +1048,16 @@ export class Bot {
     if (wanted !== "all" && Number(wanted) > qty) notes.push(`Υπάρχουν μόνο ${qty} διαθέσιμοι.`);
     if (n > affordable) { notes.push(`Το υπόλοιπο φτάνει για ${affordable}.`); n = affordable; }
     if (limit && n > limit) { notes.push(`Όριο MAX_BUY: ${limit}.`); n = limit; }
-    if (n <= 0) return this.send(`💸 Δεν φτάνει το υπόλοιπο ($${balance.toFixed(2)}) ούτε για έναν αριθμό ($${price}).`);
+    if (p?.maxOpen && n > p.maxOpen) { notes.push(`Το ${p.name} επιτρέπει έως ${p.maxOpen} ανοιχτούς αριθμούς.`); n = p.maxOpen; }
+    if (n <= 0) return this.send(`💸 Δεν φτάνει το υπόλοιπο (${m(balance.toFixed(2))}) ούτε για έναν αριθμό (${m(price)}).`);
     const d = demo ? "|d" : "";
-    const text = this.priceWarning(price, this.warnLimit(key, await this.warnMap())) + (demo ? "🧪 DEMO – η αγορά θα είναι εικονική\n" : "") +
+    const total = (price * n).toFixed(2);
+    const totalUsd = p && p.cur !== "$" && p.rate ? ` (≈$${(price * n * p.rate).toFixed(2)})` : "";
+    const text = this.priceWarning(price, this.warnLimit(key, await this.warnMap()), key) + (demo ? "🧪 DEMO – η αγορά θα είναι εικονική\n" : "") +
       `🛒 Αγορά ${n} αριθμών\n${await this.label(key)}\n` +
-      `Τιμή: ~$${price} / αριθμό → σύνολο ~$${(price * n).toFixed(2)}\n` +
-      `Υπόλοιπο: $${balance.toFixed(2)}\n` + (notes.length ? notes.join("\n") + "\n" : "") +
+      `Τιμή: ~${this.priceStr(key, price)} / αριθμό → σύνολο ~${m(total)}${totalUsd}\n` +
+      `Υπόλοιπο${this.multi() ? ` ${this.provName(prov)}` : ""}: ${m(balance.toFixed(2))}\n` + (notes.length ? notes.join("\n") + "\n" : "") +
+      (p ? "Η τελική τιμή ορίζεται από τον πάροχο τη στιγμή της αγοράς. Τα SMS έρχονται live εδώ.\n" : "") +
       "\nΕπιβεβαιώνεις; (λήγει σε 5 λεπτά)";
     return this.send(text, [[{ text: "✅ Επιβεβαίωση", callback_data: `c|${key}|${n}${d}` },
       { text: "❌ Ακύρωση", callback_data: "x" }]]);
@@ -824,12 +1104,11 @@ export class Bot {
   async purchaseStep() {
     const job = await this.storage.get("job");
     if (!job) return false;
-    const { service, country, hours } = Bot.parseKey(job.key);
     for (let i = 0; i < BATCH && job.bought.length < job.n && !job.stop; i++) {
       try {
         const b = job.demo
           ? { number: `30690000${String(job.bought.length).padStart(4, "0")}`, id: `demo${job.bought.length}`, cost: DEMO_OFFER[0], end: "—" }
-          : await this.buyOne(service, country, hours);
+          : await this.buyFor(job.key);
         job.bought.push(b);
       } catch (e) {
         job.stop = e.message; // π.χ. NO_NUMBERS, NO_BALANCE: σταματά
@@ -1091,11 +1370,11 @@ export class Bot {
 
   async finish(job) {
     await this.storage.delete("job");
-    const { service, country, hours } = Bot.parseKey(job.key);
+    const { prov, hours } = Bot.parseKey(job.key);
     const total = job.bought.reduce((s, b) => s + (b.cost != null ? Number(b.cost) : 0), 0);
     let head = (job.demo ? "🧪 DEMO – καμία πραγματική αγορά\n" : "") +
       `${job.bought.length ? "✅" : "❌"} Αγοράστηκαν ${job.bought.length}/${job.n}\n${await this.label(job.key)}\n`;
-    if (total) head += `Κόστος: $${total.toFixed(2)}\n`;
+    if (total) head += `Κόστος: ${prov ? this.money(prov, total.toFixed(2)) : `$${total.toFixed(2)}`}\n`;
     if (job.stop) head += `Σταμάτησε: ${job.stop}\n`;
     await this.edit(job.msg, head.trim());
     const lines = job.bought.map(b => `+${b.number}  (id ${b.id}, λήξη ${/T\d\d:/.test(String(b.end)) ? fmtDate(b.end) : b.end})`);
@@ -1104,11 +1383,11 @@ export class Bot {
     }
     console.log(`αγορά ${job.key}: ${job.bought.length}/${job.n} ${job.demo ? "(demo)" : ""} ${job.stop || ""}`);
     // 20 λεπτά: ζωντανή αναμονή SMS, κάθε κωδικός έρχεται στο Telegram μόλις φτάσει.
-    if (!hours && !job.demo && job.bought.length) await this.startLive(job.bought);
+    if (!hours && !job.demo && job.bought.length) await this.startLive(job.bought, prov);
     // Ρωτάει αμέσως για τους υπόλοιπους.
     let rest;
     try {
-      rest = job.demo ? [DEMO_OFFER[0], DEMO_OFFER[1] - job.bought.length] : await this.getOffer(service, country, hours);
+      rest = job.demo ? [DEMO_OFFER[0], DEMO_OFFER[1] - job.bought.length] : await this.offerFor(job.key);
     } catch {
       return;
     }
@@ -1130,12 +1409,14 @@ export class Bot {
   // Μετά την αγορά, το bot ρωτά το HeroSMS κάθε λίγα δευτερόλεπτα και στέλνει κάθε νέο SMS αμέσως.
   // Ένα μήνυμα «📲 Live» ανά αγορά ανανεώνεται με την κατάσταση κάθε αριθμού. Μόνο ανάγνωση: ποτέ ακύρωση.
 
-  async startLive(bought) {
+  async startLive(bought, prov = null) {
     const live = (await this.storage.get("live")) || { items: [], batches: {}, rr: 0, next: 0 };
-    const fallback = this.now() + 20 * 60 * 1000;
+    const fallback = this.now() + SHORT_MS;
     const items = bought.map(b => {
       const end = Date.parse(b.end);
-      return { id: String(b.id), phone: String(b.number), until: Number.isFinite(end) ? end : fallback, seen: [], codes: [], state: "wait" };
+      const it = { id: String(b.id), phone: String(b.number), until: Number.isFinite(end) ? end : fallback, seen: [], codes: [], state: "wait" };
+      if (prov) it.prov = prov; // άλλος πάροχος: έλεγχος με getStatus
+      return it;
     });
     const msg = await this.send("📲 Live – ξεκινά η αναμονή SMS…");
     const batch = String(msg.message_id);
@@ -1205,28 +1486,50 @@ export class Bot {
     let calls = 0;
     for (let k = 0; k < open.length && calls < LIVE_BUDGET; k++) {
       const i = open[(live.rr + k) % open.length];
-      let d;
-      try {
-        d = await this.heroV1(`/activations/${encodeURIComponent(i.id)}/otp`, { size: 10, page: 1 });
-        calls++;
-      } catch (e) {
-        calls++;
-        if (e.status === 404 || e.status === 410) { i.state = "ended"; changed.add(i.batch); continue; }
-        console.log("live σφάλμα:", e.message);
-        break; // γενικό σφάλμα: ξαναδοκιμάζει στον επόμενο γύρο
+      let msgs;
+      if (i.prov) {
+        // Άλλος πάροχος: getStatus (μόνο ανάγνωση). STATUS_OK/STATUS_WAIT_RETRY φέρνουν τον κωδικό.
+        const p = this.provider(i.prov);
+        if (!p) { i.state = "ended"; changed.add(i.batch); continue; }
+        let s;
+        try {
+          s = String(await this.api(p, "getStatus", { id: i.id }));
+          calls++;
+        } catch (e) {
+          calls++;
+          if (/NO_ACTIVATION|WRONG_ACTIVATION_ID|BAD_ID/.test(e.message)) { i.state = "ended"; changed.add(i.batch); continue; }
+          console.log(`live σφάλμα ${p.name}:`, e.message);
+          continue; // ξαναδοκιμάζει στον επόμενο γύρο, χωρίς να καθυστερεί τους άλλους
+        }
+        if (/^STATUS_CANCEL/.test(s)) { i.state = "ended"; changed.add(i.batch); continue; }
+        const m = /^STATUS_(?:OK|WAIT_RETRY):([\s\S]+)$/.exec(s);
+        msgs = m ? [{ id: `code:${m[1].trim()}`, smsCode: m[1].trim(), smsText: "", phoneFrom: "", receivedAt: new Date(now).toISOString() }] : [];
+      } else {
+        let d;
+        try {
+          d = await this.heroV1(`/activations/${encodeURIComponent(i.id)}/otp`, { size: 10, page: 1 });
+          calls++;
+        } catch (e) {
+          calls++;
+          if (e.status === 404 || e.status === 410) { i.state = "ended"; changed.add(i.batch); continue; }
+          console.log("live σφάλμα:", e.message);
+          break; // γενικό σφάλμα: ξαναδοκιμάζει στον επόμενο γύρο
+        }
+        msgs = (d?.data || []).slice().sort((a, b) => String(a.receivedAt).localeCompare(String(b.receivedAt)));
       }
-      const msgs = (d?.data || []).slice().sort((a, b) => String(a.receivedAt).localeCompare(String(b.receivedAt)));
       for (const m of msgs) {
         const sig = String(m.id ?? `${m.receivedAt}|${m.smsText}`);
         if (i.seen.includes(sig)) continue;
         i.seen.push(sig);
         const text = fullText(m.smsText || m.smsCode || "");
         const code = String(m.smsCode || "").trim();
-        i.codes.push(/^[\w-]{3,10}$/.test(code) ? code : "SMS");
+        const isCode = /^[\w-]{3,10}$/.test(code);
+        i.codes.push(isCode ? code : "SMS");
         changed.add(i.batch);
-        await this.send(`📩 SMS στο ${localPhone(i.phone)}\n` +
-          (/^[\w-]{3,10}$/.test(code) ? `🔑 Κωδικός: ${code}\n` : "") +
-          `από: ${m.phoneFrom || "—"} · ${fmtDate(m.receivedAt)}\n\n${text || "(χωρίς κείμενο)"}`);
+        const body = i.prov && isCode && text === code ? "" : `\n\n${text || "(χωρίς κείμενο)"}`;
+        await this.send(`📩 SMS στο ${localPhone(i.phone)}${i.prov ? ` (${this.provName(i.prov)})` : ""}\n` +
+          (isCode ? `🔑 Κωδικός: ${code}\n` : "") +
+          `${i.prov ? "" : `από: ${m.phoneFrom || "—"} · `}${fmtDate(m.receivedAt)}${body}`);
         calls++;
       }
       await this.storage.put("live", live); // κάθε SMS αποθηκεύεται αμέσως: δεν ξαναστέλνεται
@@ -1322,6 +1625,42 @@ function fmtDate(iso) {
 function usd(n) {
   const c = Number(n) * 100;
   return Math.abs(c - Math.round(c)) < 1e-9 ? Number(n).toFixed(2) : String(Number(n));
+}
+
+/** 0.6125 -> '0.613' (για το «≈$» μιας μετατροπής) */
+function round3(n) {
+  return String(Math.round(Number(n) * 1000) / 1000);
+}
+
+/** 'https://api.sms-man.com/stubs/handler_api.php' -> 'https://sms-man.com' */
+function siteOf(base) {
+  try {
+    const u = new URL(base);
+    return `${u.protocol}//${u.host.replace(/^api\d*\./, "")}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Απάντηση getPrices οποιουδήποτε παρόχου -> [τιμή, ποσότητα] ή null.
+ * Δέχεται τη συνήθη μορφή {χώρα:{υπηρεσία:{cost,count}}}, τη μορφή {υπηρεσία:{cost,count}} (SMS-Man)
+ * και ανά «operator» (5sim: {greece:{other:{virtual34:{cost,count},…}}}): η φθηνότερη με αριθμούς, ποσότητα = άθροισμα.
+ * Αν η απάντηση έχει πολλές χώρες/υπηρεσίες (δεν είναι σαφές ποια είναι η δική μας), επιστρέφει null.
+ */
+export function parseOffer(data, service, country) {
+  const isLeaf = o => !!o && typeof o === "object" && ("cost" in o || "price" in o) && "count" in o;
+  if (!data || typeof data !== "object") return null;
+  let node = data?.[String(country)]?.[service] ?? data?.[service] ?? data;
+  while (node && typeof node === "object" && !isLeaf(node) && Object.keys(node).length === 1) node = Object.values(node)[0];
+  if (!node || typeof node !== "object") return null;
+  const leaves = isLeaf(node) ? [node] : Object.values(node).filter(isLeaf);
+  if (!leaves.length || (!isLeaf(node) && leaves.length !== Object.keys(node).length)) return null;
+  const cost = l => Number(l.cost ?? l.price);
+  const stocked = leaves.filter(l => Number(l.count) > 0 && Number.isFinite(cost(l)));
+  const pool = stocked.length ? stocked : leaves.filter(l => Number.isFinite(cost(l)));
+  if (!pool.length) return null;
+  return [Math.min(...pool.map(cost)), stocked.reduce((s, l) => s + Number(l.count), 0)];
 }
 
 /** Όριο προειδοποίησης από κείμενο: «0.50», «0,5», «$0.6» -> αριθμός· «όχι»/«off»/«0» -> "off". */
