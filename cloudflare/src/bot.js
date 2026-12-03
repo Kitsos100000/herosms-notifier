@@ -260,12 +260,12 @@ export class Bot {
    * Πόσοι αριθμοί υπάρχουν (και τιμή) για την ίδια υπηρεσία/χώρα σε κάθε διάρκεια. Μόνο ανάγνωση.
    * known: προσφορές που διαβάστηκαν ήδη σε αυτή την εκτέλεση (key -> [τιμή, ποσότητα] | null | Error), για λιγότερες κλήσεις.
    */
-  async overview(key, known = new Map()) {
+  async overviewData(key, known = new Map()) {
     const { service, country } = Bot.parseKey(key);
     const name = (await this.label(key)).split(" – ").slice(0, 2).join(" – ");
     const watched = new Set(await this.watchKeys());
     const warn = await this.warnMap();
-    const lines = [];
+    const items = [];
     for (const h of this.overviewHours()) {
       const k = Bot.keyFor(service, country, h);
       let o = known.get(k);
@@ -275,14 +275,77 @@ export class Bot {
         } catch (e) {
           o = e;
         }
+        known.set(k, o);
       }
+      const error = o instanceof Error ? o : null;
+      const offer = error ? null : o;
       const limit = this.warnLimit(k, warn);
-      const info = o instanceof Error ? `σφάλμα (${o.title || o.message})`
-        : o && o[1] > 0 ? `${o[1]} αριθμοί – $${o[0]}${limit != null && o[0] > limit ? " ⚠️" : ""}`
-        : "κανένας διαθέσιμος";
-      lines.push(`• ${periodGr(h)}: ${info}${watched.has(k) ? " 🔔" : ""}`);
+      items.push({
+        hours: h, key: k, offer, error, limit, watched: watched.has(k),
+        available: !!offer && offer[1] > 0,
+        expensive: !!offer && limit != null && offer[0] > limit,
+      });
     }
-    return `📊 ${name} – όλες οι διάρκειες:\n${lines.join("\n")}\n(🔔 = έχεις ειδοποίηση · ρύθμιση: /alerts)`;
+    return { name, items };
+  }
+
+  /** Η σύνοψη σε μορφή εύκολη στο μάτι: διαθέσιμα, χωρίς αριθμούς, ειδοποιήσεις. */
+  async overview(key, known = new Map()) {
+    return Bot.overviewText(await this.overviewData(key, known));
+  }
+
+  static overviewText({ name, items }) {
+    const avail = items.filter(i => i.available);
+    const empty = items.filter(i => !i.error && !i.available);
+    const failed = items.filter(i => i.error);
+    const watched = items.filter(i => i.watched);
+    const parts = [`📊 ${name}`];
+    parts.push(avail.length
+      ? "🟢 Διαθέσιμοι τώρα\n" + avail.map(i =>
+        `• ${periodGr(i.hours)} — ${i.offer[1]} αριθμοί · $${i.offer[0]}${i.expensive ? " ⚠️" : ""}`).join("\n")
+      : "🔴 Κανένας διαθέσιμος αριθμός τώρα");
+    if (empty.length && avail.length) parts.push(`⚪ Χωρίς αριθμούς: ${empty.map(i => periodGr(i.hours)).join(", ")}`);
+    if (failed.length) {
+      parts.push(`⚠️ Δεν απάντησε: ${failed.map(i => `${periodGr(i.hours)} (${i.error.title || i.error.message})`).join(", ")}`);
+    }
+    const notes = [`🔔 Ειδοποίηση για: ${watched.length ? watched.map(i => periodGr(i.hours)).join(", ") : "καμία"} (/alerts)`];
+    const marked = avail.filter(i => i.expensive);
+    if (marked.length) {
+      const limits = [...new Set(marked.map(i => i.limit))];
+      notes.push(`⚠️ = τιμή πάνω από το όριό σου${limits.length === 1 ? ` ($${usd(limits[0])})` : ""}`);
+    }
+    parts.push(notes.join("\n"));
+    return parts.join("\n\n");
+  }
+
+  /** Σύνοψη με κουμπιά: μία κατηγορία για αγορά, ανανέωση, ρυθμίσεις ειδοποιήσεων. */
+  async overviewMessage(key, known = new Map()) {
+    const data = await this.overviewData(key, known);
+    const buyable = data.items.filter(i => i.available && i.hours);
+    let text = Bot.overviewText(data);
+    if (buyable.length) text += "\n\n👇 Πάτα μια κατηγορία για να αγοράσεις";
+    if (data.items.some(i => i.available && !i.hours)) text += "\n(τα 20 λεπτά αγοράζονται μόνο από τη σελίδα του HeroSMS)";
+    const rows = [];
+    for (let i = 0; i < buyable.length; i += 2) {
+      rows.push(buyable.slice(i, i + 2).map(it => ({
+        text: `🛒 ${periodGr(it.hours)} · $${it.offer[0]}${it.expensive ? " ⚠️" : ""}`, callback_data: `p|${it.key}`,
+      })));
+    }
+    rows.push([{ text: "🔄 Ανανέωση", callback_data: "o" }, { text: "🔔 Ειδοποιήσεις", callback_data: "al" }]);
+    return { text, rows, data };
+  }
+
+  /** Πάτησες μια κατηγορία: δείχνει τι υπάρχει και ρωτά πόσους (μετά: επιβεβαίωση όπως πάντα). */
+  async pickCategory(key) {
+    const c = this.categoryKeys().find(x => x.key === key);
+    if (!c || !c.hours) return; // μόνο ενοικιάσεις της λίστας
+    const { service, country, hours } = Bot.parseKey(key);
+    const offer = await this.getOffer(service, country, hours);
+    if (!this.available(offer)) return this.send(`😕 Δεν υπάρχουν πλέον διαθέσιμοι αριθμοί.\n${await this.label(key)}`);
+    const [price, qty] = offer;
+    const warning = this.priceWarning(price, this.warnLimit(key, await this.warnMap()));
+    return this.send(`${warning}🛒 ${await this.label(key)}\nΔιαθέσιμοι: ${qty} αριθμοί · $${price} ο καθένας\n\nΠόσους θέλεις να αγοράσεις;`,
+      Bot.buyButtons(key, qty, false));
   }
 
   /** Η σύνοψη ως επιπλέον κομμάτι μηνύματος· αν αποτύχει, απλώς λείπει. */
@@ -503,6 +566,9 @@ export class Bot {
         }
         return this.startPurchase(msg, key, Number(arg), demo);
       }
+      if (kind === "p") return this.pickCategory(key);
+      if (kind === "o") return this.manualCheck(msg);
+      if (kind === "al") return this.showAlerts();
       if (kind === "w") return this.toggleWatch(msg, key);
       if (kind === "l") return this.askWarn(key);
       if (kind === "x") return this.edit(msg, "❌ Ακυρώθηκε.");
@@ -521,8 +587,7 @@ export class Bot {
     }
     if (text === "/start") {
       return this.send("Όλες οι εντολές είναι στο Menu του bot:\n" +
-        "/check – έλεγχος διαθεσιμότητας τώρα\n" +
-        "/all – πόσοι αριθμοί υπάρχουν σε κάθε διάρκεια (20 λεπτά, 1, 3, 7, 14, 30 ημέρες)\n" +
+        "/check – τι υπάρχει τώρα σε κάθε διάρκεια, με κουμπιά αγοράς (ίδιο με /all)\n" +
         "/alerts – για ποιες διάρκειες θέλεις ειδοποίηση και όριο ⚠️ για την καθεμία\n" +
         "/warn 7 0.60 – όριο ⚠️ με εντολή (ή /warn όλα 0.50, /warn 3 όχι)\n" +
         "/list – ενεργοί αριθμοί (νεότερος → παλαιότερος)\n" +
@@ -540,7 +605,7 @@ export class Bot {
     if (command === "/confirm") return this.confirmFinish(args.join(" "));
     if (command === "/all") {
       await this.storage.delete("ask");
-      return this.send(await this.overview(this.baseKey()));
+      return this.manualCheck();
     }
     if (command === "/alerts") {
       await this.storage.delete("ask");
@@ -576,34 +641,18 @@ export class Bot {
     if (ask && text) return this.send("Γράψε μόνο έναν αριθμό, π.χ. 7");
   }
 
-  async manualCheck() {
-    const keys = await this.watchKeys();
-    if (!keys.length) {
-      return this.send(`🔕 Δεν έχεις ενεργή ειδοποίηση για καμία διάρκεια. Άνοιξέ τες με /alerts${await this.overviewBlock(this.baseKey())}`);
-    }
+  /** /check, /all και «🔄 Ανανέωση»: ΕΝΑ μήνυμα με όλες τις κατηγορίες και κουμπιά αγοράς. msg: ανανεώνει αυτό το μήνυμα. */
+  async manualCheck(msg = null) {
+    const { text, rows, data } = await this.overviewMessage(this.baseKey());
+    // Ό,τι είδες εδώ δεν ξαναστέλνεται από τον αυτόματο έλεγχο (ούτε ως «διαθέσιμο» ούτε ως «αλλαγή τιμής»).
     const sent = (await this.storage.get("sent")) || {};
-    const known = new Map(), found = [], missing = [];
-    for (const key of keys) {
-      const { service, country, hours } = Bot.parseKey(key);
-      try {
-        const offer = await this.getOffer(service, country, hours);
-        known.set(key, offer);
-        if (offer) await this.rememberPrice(key, offer[0]); // να μη στείλει μετά ο cron «αλλαγή τιμής» για ό,τι είδες ήδη
-        if (this.available(offer)) found.push({ key, offer });
-        else missing.push(`❌ Δεν υπάρχουν διαθέσιμοι τώρα: ${await this.label(key)}`);
-      } catch (e) {
-        known.set(key, e);
-        missing.push(`⚠️ Σφάλμα στον έλεγχο: ${await this.label(key)}: ${e.message}`);
-      }
+    for (const it of data.items) {
+      if (!it.watched || !it.offer) continue;
+      await this.rememberPrice(it.key, it.offer[0]);
+      if (this.available(it.offer)) sent[it.key] = this.now();
     }
-    for (let i = 0; i < found.length; i++) {
-      const { key, offer } = found[i];
-      const last = i === found.length - 1 && !missing.length;
-      await this.alert(key, offer, false, "🔍 Υπάρχουν διαθέσιμοι!", null, last ? await this.overviewBlock(key, known) : "");
-      sent[key] = this.now(); // να μην ξαναστείλει ο αυτόματος έλεγχος την ίδια ειδοποίηση
-    }
-    if (missing.length) await this.send(missing.join("\n") + await this.overviewBlock(keys[0], known));
     await this.storage.put("sent", sent);
+    return msg ? this.edit(msg, text, rows) : this.send(text, rows);
   }
 
   async askQuantity(key, demo) {

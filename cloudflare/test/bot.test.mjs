@@ -59,6 +59,7 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
       if (action === "getServicesList") return json({ status: "success", services: [{ code: "ot", name: "Any other" }] });
       if (action === "getCountries") return json({ 129: { id: 129, eng: "Greece" } });
       if (action === "getRentNumber") {
+        w.rentDurations = [...(w.rentDurations || []), Number(p.get("duration"))];
         if (w.failAfter !== null && w.bought >= w.failAfter) return json({ title: "NO_NUMBERS", details: "Numbers Gone" }, 404);
         w.bought++;
         if (w.offer) w.offer = [w.offer[0], w.offer[1] - 1];
@@ -167,31 +168,69 @@ test("όλες οι διάρκειες: /all, μέσα στην ειδοποίη
   const w = world({ offer: [0.975, 134] });
   w.act20 = [0.15, 8960];
   w.rent = { 72: [0.525, 134], 336: [1.5, 0] };
-  await w.type("/all");
-  const t = w.last().text;
-  assert.match(t, /^📊 Any other – Greece – όλες οι διάρκειες:/);
-  assert.match(t, /• 20 λεπτά: 8960 αριθμοί – \$0\.15\n/);
-  assert.match(t, /• 1 ημέρα: κανένας διαθέσιμος\n/);
-  assert.match(t, /• 3 ημέρες: 134 αριθμοί – \$0\.525 ⚠️\n/);
-  assert.match(t, /• 7 ημέρες: 134 αριθμοί – \$0\.975 ⚠️ 🔔\n/);
-  assert.match(t, /• 14 ημέρες: κανένας διαθέσιμος\n/, "ποσότητα 0 = κανένας");
-  assert.match(t, /• 30 ημέρες: κανένας διαθέσιμος\n\(🔔 = έχεις ειδοποίηση/);
-  assert.equal(w.bought, 0);
-  // Μέσα στην αυτόματη ειδοποίηση.
-  await w.bot.cron();
-  assert.match(w.last().text, /Διαθέσιμο στο HeroSMS[\s\S]*📊[\s\S]*20 λεπτά: 8960/);
-  // Στο /check και όταν δεν υπάρχουν 7ήμεροι.
-  w.offer = null;
+  await w.press("w|24"); // ειδοποίηση και για 1 ημέρα
+  const before = w.sent.length;
   await w.type("/check");
-  assert.match(w.last().text, /Δεν υπάρχουν διαθέσιμοι τώρα[\s\S]*20 λεπτά: 8960/);
+  assert.equal(w.sent.length, before + 1, "ΕΝΑ μήνυμα, όχι χωριστά «Υπάρχουν διαθέσιμοι»");
+  const m = w.last();
+  assert.equal(m.text,
+    "📊 Any other – Greece\n\n" +
+    "🟢 Διαθέσιμοι τώρα\n" +
+    "• 20 λεπτά — 8960 αριθμοί · $0.15\n" +
+    "• 3 ημέρες — 134 αριθμοί · $0.525 ⚠️\n" +
+    "• 7 ημέρες — 134 αριθμοί · $0.975 ⚠️\n\n" +
+    "⚪ Χωρίς αριθμούς: 1 ημέρα, 14 ημέρες, 30 ημέρες\n\n" +
+    "🔔 Ειδοποίηση για: 1 ημέρα, 7 ημέρες (/alerts)\n" +
+    "⚠️ = τιμή πάνω από το όριό σου ($0.50)\n\n" +
+    "👇 Πάτα μια κατηγορία για να αγοράσεις\n" +
+    "(τα 20 λεπτά αγοράζονται μόνο από τη σελίδα του HeroSMS)");
+  assert.deepEqual(w.buttons(m), ["p|ot:129:72", "p|ot:129:168", "o", "al"]);
+  assert.equal(m.reply_markup.inline_keyboard[0][0].text, "🛒 3 ημέρες · $0.525 ⚠️");
+  // Ο αυτόματος έλεγχος δεν ξαναστέλνει ό,τι είδες.
+  await w.bot.cron();
+  assert.equal(w.sent.length, before + 1);
+  // Κατηγορία -> πόσους -> επιβεβαίωση -> αγορά 3 ημερών.
+  await w.press("p|ot:129:72");
+  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ.*\$0\.525[\s\S]*🛒 Any other – Greece – 3 days\nΔιαθέσιμοι: 134 αριθμοί · \$0\.525 ο καθένας\n\nΠόσους θέλεις να αγοράσεις;$/);
+  assert.deepEqual(w.buttons(w.last()), ["b|ot:129:72|1", "b|ot:129:72|5", "b|ot:129:72|10", "b|ot:129:72|all", "a|ot:129:72"]);
+  assert.equal(w.bought, 0, "ακόμα καμία αγορά");
+  await w.press("b|ot:129:72|5");
+  assert.match(w.last().text, /Αγορά 5 αριθμών\nAny other – Greece – 3 days/);
+  assert.equal(w.bought, 0);
+  await w.press("c|ot:129:72|5");
+  await w.runAlarms();
+  assert.equal(w.bought, 5);
+  assert.deepEqual(w.rentDurations, [72, 72, 72, 72, 72], "αγόρασε 3 ημέρες, όχι 7");
+  // Ανανέωση: αλλάζει το ίδιο μήνυμα.
+  const e = w.edits.length;
+  await w.press("o");
+  assert.equal(w.edits.length, e + 1);
+  assert.match(w.edits.at(-1).text, /^📊 Any other – Greece/);
+  await w.press("al");
+  assert.match(w.last().text, /^🔔 Ειδοποιήσεις/);
+  // Ξένα ή άκυρα κουμπιά κατηγορίας: τίποτα.
+  const s = w.sent.length;
+  await w.press("p|ot:129:"); // 20 λεπτά: όχι αγορά
+  await w.press("p|ot:1:72");
+  assert.equal(w.sent.length, s);
+  // Μέσα στην αυτόματη ειδοποίηση (χωρίς κουμπιά σύνοψης).
+  const w1 = world({ offer: [0.3, 5] });
+  w1.act20 = [0.15, 10];
+  await w1.bot.cron();
+  assert.match(w1.last().text, /Διαθέσιμο στο HeroSMS[\s\S]*📊 Any other – Greece\n\n🟢 Διαθέσιμοι τώρα\n• 20 λεπτά — 10 αριθμοί/);
+  // Τίποτα διαθέσιμο.
+  const w0 = world({ offer: null });
+  await w0.type("/all");
+  assert.match(w0.last().text, /🔴 Κανένας διαθέσιμος αριθμός τώρα\n\n🔔 Ειδοποίηση για: 7 ημέρες/);
+  assert.deepEqual(w0.buttons(w0.last()), ["o", "al"]);
   // Σφάλμα σε μία διάρκεια δεν χαλάει τις υπόλοιπες.
   const w2 = world({ env: { OVERVIEW: "0,12,168" } });
   await w2.type("/all");
-  assert.match(w2.last().text, /20 λεπτά: κανένας διαθέσιμος\n• 12 ώρες: σφάλμα \(BAD_DURATION\)\n• 7 ημέρες: 300 αριθμοί/);
+  assert.match(w2.last().text, /• 7 ημέρες — 300 αριθμοί[\s\S]*⚪ Χωρίς αριθμούς: 20 λεπτά\n\n⚠️ Δεν απάντησε: 12 ώρες \(BAD_DURATION\)/);
   // Το demo δεν κάνει τις επιπλέον κλήσεις.
   const w3 = world();
   await w3.type("/demo");
-  assert.doesNotMatch(w3.last().text, /όλες οι διάρκειες/);
+  assert.doesNotMatch(w3.last().text, /📊/);
   assert.equal(w3.rentCalls || 0, 0);
 });
 
@@ -220,8 +259,8 @@ test("/alerts: ειδοποιήσεις για όποιες διάρκειες �
   assert.equal(msgs.length, 2, "μία ειδοποίηση ανά διάρκεια");
   assert.match(msgs[0].text, /Any other – Greece – 20 mins\nΠοσότητα: 9000/);
   assert.equal(msgs[0].reply_markup, undefined, "20 λεπτά: χωρίς κουμπιά αγοράς");
-  assert.doesNotMatch(msgs[0].text, /όλες οι διάρκειες/, "η σύνοψη μόνο στο τελευταίο");
-  assert.match(msgs[1].text, /7 days[\s\S]*📊[\s\S]*20 λεπτά: 9000 αριθμοί – \$0\.15 🔔[\s\S]*3 ημέρες: 20 αριθμοί/);
+  assert.doesNotMatch(msgs[0].text, /📊/, "η σύνοψη μόνο στο τελευταίο");
+  assert.match(msgs[1].text, /7 days[\s\S]*📊[\s\S]*20 λεπτά — 9000 αριθμοί · \$0\.15\n• 3 ημέρες — 20 αριθμοί[\s\S]*Ειδοποίηση για: 20 λεπτά, 7 ημέρες/);
   await w.bot.cron();
   assert.equal(w.sent.length, before + 2, "όχι διπλή");
   // 3 ημέρες: ήδη διαθέσιμοι -> ειδοποίηση στο επόμενο λεπτό.
@@ -235,7 +274,7 @@ test("/alerts: ειδοποιήσεις για όποιες διάρκειες �
   w.offer = [0.45, 50]; await w.bot.cron();
   assert.equal(w.sent.length, n, "καμία ειδοποίηση, ούτε για αλλαγή τιμής");
   await w.type("/check");
-  assert.match(w.last().text, /🔕 Δεν έχεις ενεργή ειδοποίηση[\s\S]*📊/);
+  assert.match(w.last().text, /🔔 Ειδοποίηση για: καμία \(\/alerts\)/);
   // Όλες: ξαναέρχονται (ξεχάστηκε ότι είχαν ειδοποιήσει).
   await w.press("w|all");
   assert.equal((await w.storage.get("watch")).length, 6);
@@ -249,14 +288,19 @@ test("/alerts: ειδοποιήσεις για όποιες διάρκειες �
   assert.equal(w.sent.length, s);
 });
 
-test("/check με πολλές διάρκειες: ειδοποίηση για όσες έχουν, μία γραμμή για όσες όχι", async () => {
+test("/check με πολλές διάρκειες: ένα μήνυμα, και μετά ο cron ειδοποιεί μόνο για νέα", async () => {
   const w = world({ offer: [0.4, 50] });
   await w.press("w|24");
   await w.press("w|0");
+  const before = w.sent.length;
   await w.type("/check");
-  const a = w.sent.find(m => /Υπάρχουν διαθέσιμοι/.test(m.text));
-  assert.match(a.text, /7 days/);
-  assert.match(w.last().text, /Δεν υπάρχουν διαθέσιμοι τώρα: Any other – Greece – 20 mins\n❌ Δεν υπάρχουν διαθέσιμοι τώρα: Any other – Greece – 1 day\n\n📊/);
+  assert.equal(w.sent.length, before + 1);
+  assert.doesNotMatch(w.last().text, /Υπάρχουν διαθέσιμοι!/);
+  assert.match(w.last().text, /• 7 ημέρες — 50 αριθμοί · \$0\.4\n\n⚪ Χωρίς αριθμούς: 20 λεπτά, 1 ημέρα, 3 ημέρες/);
+  w.rent = { 24: [0.2, 3] }; // βγήκαν 1ήμεροι
+  await w.bot.cron();
+  assert.equal(w.sent.length, before + 2);
+  assert.match(w.last().text, /Διαθέσιμο στο HeroSMS!\nAny other – Greece – 1 day/);
 });
 
 test("όριο ⚠️ ανά διάρκεια: κουμπί, εντολή /warn, «όχι»", async () => {
@@ -275,7 +319,8 @@ test("όριο ⚠️ ανά διάρκεια: κουμπί, εντολή /warn,
   const [m20, m7] = w.sent.slice(before);
   assert.match(m20.text, /^⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – \$0\.25 ανά αριθμό \(πάνω από \$0\.20\)/);
   assert.doesNotMatch(m7.text, /ΠΡΟΣΟΧΗ/, "7 ημέρες $0.40 < $0.50");
-  assert.match(m7.text, /20 λεπτά: 100 αριθμοί – \$0\.25 ⚠️ 🔔/);
+  assert.match(m7.text, /20 λεπτά — 100 αριθμοί · \$0\.25 ⚠️\n• 7 ημέρες — 50 αριθμοί · \$0\.4\n/);
+  assert.match(m7.text, /⚠️ = τιμή πάνω από το όριό σου \(\$0\.20\)/);
   // Με εντολή.
   await w.type("/warn 7 0.30");
   assert.match(w.last().text, /✅ 7 ημέρες · ⚠️ πάνω από \$0\.30/);
@@ -439,12 +484,12 @@ test("demo: εικονικές αγορές", async () => {
 test("Έλεγχος τώρα, /start, /balance", async () => {
   let w = world();
   await w.type(CHECK_TEXT);
-  assert.match(w.last().text, /Υπάρχουν διαθέσιμοι/);
+  assert.match(w.last().text, /🟢 Διαθέσιμοι τώρα\n• 7 ημέρες — 300 αριθμοί/);
   await w.bot.cron();
   assert.equal(w.sent.length, 1, "ο αυτόματος έλεγχος δεν επαναλαμβάνει");
   w = world({ offer: null });
   await w.type("/check");
-  assert.match(w.last().text, /Δεν υπάρχουν διαθέσιμοι τώρα/);
+  assert.match(w.last().text, /🔴 Κανένας διαθέσιμος αριθμός τώρα/);
   await w.type("/start");
   assert.deepEqual(w.last().reply_markup, { remove_keyboard: true }, "χωρίς κουμπιά, μόνο Menu");
   await w.type("/balance");
