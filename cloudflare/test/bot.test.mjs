@@ -109,6 +109,18 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
       }
       throw new Error("unexpected hero action " + action);
     }
+    // Ψεύτικο ιστορικό SMS-Man (control API): μόνο ανάγνωση, νεότεροι πρώτοι, σε σελίδες.
+    if (url.startsWith("https://api.sms-man.test/control/")) {
+      const u = new URL(url);
+      assert.equal(u.pathname, "/control/get-all-requests", "μόνο ανάγνωση ιστορικού");
+      assert.equal(init?.method || "GET", "GET");
+      assert.equal(u.searchParams.get("token"), "sk");
+      w.manCalls = (w.manCalls || 0) + 1;
+      if (w.manDown) return json({ success: false, error_code: "wrong_token", error_msg: "Wrong token" });
+      const rows = w.manReqs || [];
+      const lim = Number(u.searchParams.get("limit")) || 20, page = Number(u.searchParams.get("page")) || 1;
+      return json({ pages: Math.ceil(rows.length / lim), currency: "RUB", data: rows.slice((page - 1) * lim, page * lim) });
+    }
     // Ψεύτικοι άλλοι πάροχοι (API τύπου SMS-Activate). Μόνο αυτές οι ενέργειες επιτρέπονται: ποτέ setStatus (ακύρωση).
     const pm = w.provMocks && Object.values(w.provMocks).find(m => url.startsWith(m.base + "?"));
     if (pm) {
@@ -1277,37 +1289,76 @@ test("αγορά: δεν μπορεί να ελεγχθεί η τιμή -> στ�
 
 // ------------------------------------------------------------ 📒 ιστορικό εξόδων
 
-test("ιστορικό: HeroSMS ανά ημέρα από τον πάροχο, άλλοι από τις αγορές του bot, σύνολα", async () => {
+/** Γραμμή ιστορικού SMS-Man όπως τη δίνει ο πάροχος (ώρα Μόσχας, μία χρέωση ανά SMS). */
+function manRow(id, created, smsCosts = []) {
+  return { request_id: id, country_id: 222, application_id: 480, number: "306900000000", cost: "49.0000", status: smsCosts.length ? 1 : 4,
+    created, updated: created, sms: smsCosts.map(() => "1234"), message: [], smsCosts: smsCosts.map(c => ({ cost: c })), pool: "regular" };
+}
+
+test("ιστορικό: HeroSMS και SMS-Man από τους παρόχους, 5sim από τις αγορές του bot, σύνολα", async () => {
   const w = world({ offer: null, providers: true }); // ρολόι: 15/01/2027 10:00 ώρα Ελλάδας
   w.heroHist = { "2027-01-15": [1.2, 8, 3], "2027-01-10": [106.69, 6784, 404], "2026-12-20": [5, 10, 2] };
-  // Μια αγορά 3 αριθμών από το SMS-Man (49₽ ο καθένας): καταγράφεται από τη διαφορά υπολοίπου.
+  // SMS-Man (νεότεροι πρώτοι): 15/01 δύο με SMS (49 + 2×49) κι ένας χωρίς· 11/01 00:30 Μόσχας = 10/01 23:30 Ελλάδας.
+  w.manReqs = [
+    manRow(5, "2027-01-15 10:30:00", ["49.0000"]), manRow(4, "2027-01-15 10:20:00"),
+    manRow(3, "2027-01-15 10:10:00", ["49.0000", "49.0000"]), manRow(2, "2027-01-11 00:30:00", ["49.0000"]),
+    manRow(1, "2027-01-02 12:00:00"),
+  ];
+  // Αγορά από το SMS-Man μέσα από το bot: δεν μετριέται ξεχωριστά (θα φανεί στο ιστορικό του παρόχου).
   await w.press("c|smsman/ot:129:|3|49");
   await w.runAlarms();
   assert.equal(w.provMocks.smsman.n, 3);
+  assert.equal((await w.storage.get("spend"))?.smsman, undefined);
   await w.type("/menu");
   assert.ok(w.buttons(w.last()).includes("hi"), "κουμπί στο μενού");
   await w.press("hi");
   assert.match(w.edits.at(-1).text, /^⏳ Διαβάζω το ιστορικό εξόδων/);
   await w.runAlarms();
   assert.equal(w.histCalls, 30, "μία αίτηση ανά ημέρα, 30 ημέρες");
+  assert.equal(w.manCalls, 1, "μία σελίδα SMS-Man");
   const h = w.edits.at(-1);
-  assert.match(h.text, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$114\.73\n\n/);
+  // SMS-Man: 147₽ + 49₽ = 196₽ × 0.0125 = $2.45 → σύνολο 112.89 + 2.45
+  assert.match(h.text, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$115\.34\n\n/);
   assert.match(h.text, /🦸 HeroSMS — σύνολο \$112\.89 \(20\/12 – 15\/01\)\n• 15\/01: \$1\.20 · 8 αριθμοί \(3 με SMS\)\n• 10\/01: \$106\.69 · 6784 αριθμοί \(404 με SMS\)\n• 20\/12: \$5\.00 · 10 αριθμοί \(2 με SMS\)\n\n/);
-  assert.match(h.text, /🏪 SMS-Man — σύνολο \$1\.84\n• 15\/01: \$1\.84 · 3 αριθμοί\n/);
+  assert.match(h.text, /🏪 SMS-Man — σύνολο \$2\.45 \(10\/01 – 15\/01\)\n• 15\/01: \$1\.84 · 3 αριθμοί \(2 με SMS\)\n• 10\/01: \$0\.61 · 1 αριθμός \(1 με SMS\)\n\n/);
+  assert.doesNotMatch(h.text, /02\/01/, "ημέρα χωρίς χρέωση δεν φαίνεται");
   assert.match(h.text, /🏪 5sim — σύνολο \$0\.00\n• Καμία αγορά από το bot \(καταγραφή από 15\/01\)/);
+  assert.match(h.text, /SMS-Man: όλο το ιστορικό από τον ίδιο τον πάροχο/);
+  assert.match(h.text, /\n5sim: δεν δίνουν ιστορικό στο API/);
   assert.doesNotMatch(h.text, /₽/);
   assert.deepEqual(w.buttons(h), ["hi", "m"]);
-  // Δεύτερη φορά: ζητά μόνο τις 2 τελευταίες ημέρες, οι παλιές έχουν κρατηθεί.
+  // Δεύτερη φορά: HeroSMS μόνο τις 2 τελευταίες ημέρες, SMS-Man μόνο την πρώτη σελίδα.
   await w.press("hi");
   await w.runAlarms();
   assert.equal(w.histCalls, 32);
-  // Μετά από 40 ημέρες οι παλιές ημέρες μένουν στο ιστορικό, ακόμα κι αν ο πάροχος δεν τις δίνει πια.
+  assert.equal(w.manCalls, 2);
+  // Μετά από 40 ημέρες οι παλιές ημέρες μένουν, και ένας νέος αριθμός SMS-Man προστίθεται.
   w.clock += 40 * 86400_000;
   w.heroHist = {};
+  w.manReqs = [manRow(6, "2027-02-24 09:00:00", ["49.0000"]), ...w.manReqs];
   await w.type("/history");
   await w.runAlarms();
-  assert.match(w.edits.at(-1).text, /HeroSMS — σύνολο \$112\.89[\s\S]*• 10\/01: \$106\.69/);
+  const t = w.edits.at(-1).text;
+  assert.match(t, /HeroSMS — σύνολο \$112\.89[\s\S]*• 10\/01: \$106\.69/);
+  assert.match(t, /SMS-Man — σύνολο \$3\.06 \(10\/01 – 24\/02\)\n• 24\/02: \$0\.61 · 1 αριθμός \(1 με SMS\)\n• 15\/01: \$1\.84/);
   assert.equal(w.bought, 0);
+});
+
+test("ιστορικό: SMS-Man σε πολλές σελίδες, και σφάλμα του δεν σβήνει τα αποθηκευμένα", async () => {
+  const w = world({ offer: null, providers: true });
+  // 250 αριθμοί σε 3 σελίδες των 100, όλοι 14/01 (Ελλάδα), ο καθένας με ένα SMS 40₽.
+  w.manReqs = Array.from({ length: 250 }, (_, i) => manRow(1000 - i, "2027-01-14 12:00:00", ["40.0000"]));
+  await w.type("/history");
+  await w.runAlarms();
+  assert.equal(w.manCalls, 3);
+  assert.match(w.edits.at(-1).text, /SMS-Man — σύνολο \$125\.00 \(14\/01 – 14\/01\)\n• 14\/01: \$125\.00 · 250 αριθμοί \(250 με SMS\)/);
+  w.manDown = true;
+  w.clock += 86400_000;
+  await w.type("/history");
+  await w.runAlarms();
+  const t = w.edits.at(-1).text;
+  assert.match(t, /SMS-Man — σύνολο \$125\.00[\s\S]*⚠️ Δεν διαβάστηκε το ιστορικό του τώρα: wrong_token/);
+  assert.equal(await w.storage.get("hist"), undefined);
 });
 
 test("ιστορικό: σφάλμα του HeroSMS φαίνεται, χωρίς να χαθούν τα υπόλοιπα", async () => {

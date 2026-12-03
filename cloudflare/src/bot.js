@@ -30,6 +30,9 @@ const PRICE_EPS = 1e-9;
 const HIST_DAYS = 30;         // όσες ημέρες δίνει το HeroSMS στο ιστορικό του
 const HERO_HISTORY_TZ_MS = 3 * 3600_000; // το φίλτρο ημερομηνιών του ιστορικού HeroSMS είναι σε ώρα Μόσχας
 const HIST_SHOW = 45;        // ημέρες ανά πάροχο στο μήνυμα (οι παλαιότερες συνοψίζονται)
+const PROV_TZ_MS = 3 * 3600_000; // SMS-Man: οι ημερομηνίες του ιστορικού του είναι σε ώρα Μόσχας (UTC+3)
+const PROV_PAGE = 100;        // SMS-Man: αριθμοί ανά σελίδα ιστορικού
+const PROV_RESYNC_MS = 2 * 86400_000; // ξαναδιαβάζει τις 2 τελευταίες ημέρες (αλλάζουν ακόμα)
 const SHORT_MS = 20 * 60 * 1000; // διάρκεια αριθμού 20 λεπτών στους άλλους παρόχους
 const UA = { "User-Agent": "herosms-notifier/1.0" };
 // Ισοτιμίες για να φαίνονται όλα σε $ (π.χ. SMS-Man σε ρούβλια). Δωρεάν, χωρίς κλειδί, ενημερώνεται μία φορά τη μέρα.
@@ -110,6 +113,8 @@ export class Bot {
           code: cur === "$" ? "USD" : String(p.code || CUR_CODES[cur] || "").toUpperCase() || null,
           service: p.service ?? null, country: p.country ?? null,
           maxOpen: Number(p.maxOpen) > 0 ? Number(p.maxOpen) : null, site: p.site || siteOf(p.base),
+          // Δικό του ιστορικό αριθμών στο API: το SMS-Man (control/get-all-requests με το ίδιο κλειδί).
+          history: p.history ?? (/(^|\.)sms-man\./i.test(hostOf(p.base)) ? "smsman" : null),
         };
       });
     return this._providers;
@@ -1525,11 +1530,31 @@ export class Bot {
 
   // ------------------------------------------------------------ 📒 ιστορικό εξόδων
   // HeroSMS: χρεώσεις ανά ημέρα από τον ίδιο τον πάροχο (δίνει μόνο 30 ημέρες· το bot κρατά όσες διαβάζει).
-  // Άλλοι πάροχοι: δεν δίνουν ιστορικό, οπότε το bot καταγράφει κάθε αγορά που κάνει (διαφορά υπολοίπου).
+  // SMS-Man: όλοι οι αριθμοί από τον ίδιο τον πάροχο (control/get-all-requests), με τη χρέωση κάθε SMS.
+  // Υπόλοιποι πάροχοι: δεν δίνουν ιστορικό, οπότε το bot καταγράφει κάθε αγορά που κάνει (διαφορά υπολοίπου).
+
+  /** SMS-Man: μία σελίδα ιστορικού αριθμών (νεότεροι πρώτοι). Μόνο ανάγνωση. */
+  async smsmanRequests(p, page) {
+    await this.pace(p.id);
+    const q = new URLSearchParams({ token: p.key, page: String(page), limit: String(PROV_PAGE) });
+    const r = await this.fetch(`${new URL(p.base).origin}/control/get-all-requests?${q}`, { headers: UA });
+    const body = (await r.text()).trim();
+    let d;
+    try {
+      d = JSON.parse(body);
+    } catch {
+      throw new HeroError(`HTTP_${r.status}`, body.startsWith("<") ? htmlHint(body, r) : body.slice(0, 100));
+    }
+    if (!r.ok || d?.success === false || !Array.isArray(d?.data)) {
+      throw new HeroError(String(d?.error_code || `HTTP_${r.status}`), d?.error_msg ? String(d.error_msg).slice(0, 100) : undefined);
+    }
+    return d;
+  }
 
   /** Αγορά από άλλον πάροχο: πόσο κόστισε σε $ (διαφορά υπολοίπου, αλλιώς πλήθος × τιμή επιβεβαίωσης). */
   async recordSpend(job) {
     const { prov } = Bot.parseKey(job.key);
+    if (this.provider(prov)?.history) return; // το ιστορικό του το δίνει ο ίδιος ο πάροχος
     let native = null;
     if (job.balBefore != null) {
       try {
@@ -1573,7 +1598,12 @@ export class Bot {
       const day = dayShift(today, -i);
       if (i < 2 || !saved[day] || saved[day].partial) days.push(day);
     }
-    await this.storage.put("hist", { msg: m, days, i: 0, err: null, silent });
+    // Πάροχοι με δικό τους ιστορικό: την πρώτη φορά όλο, μετά μόνο από 2 ημέρες πριν τον τελευταίο έλεγχο.
+    const sync = (await this.storage.get("provSync")) || {};
+    const provs = this.providers().filter(p => p.history === "smsman").map(p => ({
+      id: p.id, page: 1, days: {}, cutoff: sync[p.id] ? athensMidnight(athensDay(sync[p.id] - PROV_RESYNC_MS)) : 0,
+    }));
+    await this.storage.put("hist", { msg: m, days, i: 0, err: null, silent, provs, perr: {} });
     await this.storage.put("histAuto", this.now());
     await this.storage.setAlarm(this.now());
   }
@@ -1608,14 +1638,65 @@ export class Bot {
       h.i++;
     }
     await this.storage.put("heroDays", saved);
-    if (h.i < h.days.length && !h.err) {
+
+    // Μετά το HeroSMS: πάροχοι με δικό τους ιστορικό, σελίδα-σελίδα (νεότεροι αριθμοί πρώτοι).
+    h.provs ||= [];
+    h.perr ||= {};
+    const heroDone = h.i >= h.days.length || h.err;
+    while (heroDone && h.provs.length && calls < STEP_BUDGET) {
+      const q = h.provs[0];
+      const p = this.provider(q.id);
+      let done = !p;
+      if (p) {
+        try {
+          const d = await this.smsmanRequests(p, q.page);
+          calls++;
+          for (const r of d.data) {
+            const ts = provTime(r.created);
+            if (!Number.isFinite(ts)) continue;
+            if (ts < q.cutoff) { done = true; break; }
+            const e = (q.days[athensDay(ts)] ||= { amt: 0, n: 0, ok: 0 });
+            // Χρεώνεται μόνο όταν έρθει SMS: smsCosts = μία χρέωση ανά SMS. Χωρίς SMS = 0.
+            const paid = (Array.isArray(r.smsCosts) ? r.smsCosts : []).reduce((s, c) => s + (Number(c?.cost) || 0), 0);
+            e.n++;
+            e.amt = Math.round((e.amt + paid) * 1e4) / 1e4;
+            if (paid > 0 || (Array.isArray(r.sms) && r.sms.length)) e.ok++;
+          }
+          if (!d.data.length || q.page >= Number(d.pages || 0)) done = true;
+          q.page++;
+        } catch (e) {
+          h.perr[q.id] = e.message;
+          h.provs.shift();
+          continue;
+        }
+      }
+      if (done) {
+        if (p) {
+          const all = (await this.storage.get("provDays")) || {};
+          const cutDay = q.cutoff ? athensDay(q.cutoff) : null;
+          const kept = Object.fromEntries(Object.entries(all[q.id] || {}).filter(([day]) => cutDay && day < cutDay));
+          all[q.id] = { ...kept, ...q.days };
+          await this.storage.put("provDays", all);
+          const sync = (await this.storage.get("provSync")) || {};
+          sync[q.id] = this.now();
+          await this.storage.put("provSync", sync);
+        }
+        h.provs.shift();
+      }
+    }
+
+    if ((h.i < h.days.length && !h.err) || h.provs.length) {
       await this.storage.put("hist", h);
-      if (!h.silent) await this.edit(h.msg, `⏳ Διαβάζω το ιστορικό εξόδων… ${h.i}/${h.days.length} ημέρες`);
+      const prog = h.i < h.days.length && !h.err
+        ? `${h.i}/${h.days.length} ημέρες HeroSMS`
+        : `${this.provName(h.provs[0].id)}, σελίδα ${h.provs[0].page}`;
+      if (!h.silent) await this.edit(h.msg, `⏳ Διαβάζω το ιστορικό εξόδων… ${prog}`);
       return true;
     }
     await this.storage.delete("hist");
     if (h.silent) {
       if (h.err) console.log("ιστορικό (αυτόματο):", h.err);
+      for (const [id, e] of Object.entries(h.perr)) console.log(`ιστορικό ${id} (αυτόματο):`, e);
       return false;
     }
     await this.sendHistory(h);
@@ -1646,7 +1727,29 @@ export class Bot {
     blocks.push(hero);
 
     let estimated = false;
+    const provDays = (await this.storage.get("provDays")) || {};
+    const ownNames = [];
     for (const p of this.providers()) {
+      if (p.history) {
+        // Από τον ίδιο τον πάροχο: όλοι οι αριθμοί του, μετατροπή σε $ με τη σημερινή ισοτιμία.
+        const rate = this.rateOf(p) || 0;
+        const s = provDays[p.id] || {};
+        const ds = Object.keys(s).filter(d => s[d].amt > 0).sort().reverse();
+        const usd = d => s[d].amt * rate;
+        const tot = ds.reduce((a, d) => a + usd(d), 0);
+        grand += tot;
+        let b = `🏪 ${p.name} — σύνολο $${fix2(tot)}${ds.length ? ` (${fmtDay(ds[ds.length - 1])} – ${fmtDay(ds[0])})` : ""}\n`;
+        b += ds.length
+          ? ds.slice(0, HIST_SHOW).map(d => line(d, { usd: usd(d), n: s[d].n }, s[d].ok ? ` (${s[d].ok} με SMS)` : "")).join("\n")
+          : "• Καμία χρέωση στο ιστορικό του";
+        if (ds.length > HIST_SHOW) {
+          b += `\n• …και ${ds.length - HIST_SHOW} παλαιότερες ημέρες: $${fix2(ds.slice(HIST_SHOW).reduce((a, d) => a + usd(d), 0))}`;
+        }
+        if (h?.perr?.[p.id]) b += `\n⚠️ Δεν διαβάστηκε το ιστορικό του τώρα: ${h.perr[p.id]}`;
+        blocks.push(b);
+        continue;
+      }
+      ownNames.push(p.name);
       const s = spend[p.id] || {};
       const ds = Object.keys(s).sort().reverse();
       const tot = ds.reduce((a, d) => a + s[d].usd, 0);
@@ -1660,8 +1763,12 @@ export class Bot {
     const notes = ["ℹ️ HeroSMS: οι χρεώσεις όπως τις δίνει ο πάροχος (οι ακυρωμένοι αριθμοί δεν χρεώνονται). " +
       "Δίνει μόνο τις τελευταίες 30 ημέρες· το bot κρατά κάθε ημέρα που διαβάζει, έτσι το ιστορικό μεγαλώνει με τον καιρό."];
     if (hd.some(d => heroDays[d].partial)) notes.push("* μόνο μέρος της ημέρας (όριο 30 ημερών του HeroSMS).");
-    if (this.multi()) {
-      notes.push("Άλλοι πάροχοι: δεν δίνουν ιστορικό στο API· μετράει το bot τις αγορές που κάνει το ίδιο " +
+    const apiNames = this.providers().filter(p => p.history).map(p => p.name);
+    if (apiNames.length) {
+      notes.push(`${apiNames.join(", ")}: όλο το ιστορικό από τον ίδιο τον πάροχο· χρεώνονται μόνο οι αριθμοί που πήραν SMS.`);
+    }
+    if (ownNames.length) {
+      notes.push(`${ownNames.join(", ")}: δεν δίνουν ιστορικό στο API· μετράει το bot τις αγορές που κάνει το ίδιο ` +
         `(διαφορά υπολοίπου πριν/μετά${since ? `, από ${fmtDay(since)}` : ""}).`);
     }
     if (estimated) notes.push("~ = εκτίμηση από την τιμή επιβεβαίωσης.");
@@ -1948,6 +2055,20 @@ function round3(n) {
 }
 
 /** 'https://api.sms-man.com/stubs/handler_api.php' -> 'https://sms-man.com' */
+function hostOf(base) {
+  try {
+    return new URL(base).host;
+  } catch {
+    return "";
+  }
+}
+
+/** SMS-Man '2026-11-27 00:08:12' (ώρα Μόσχας) -> χρονική στιγμή */
+function provTime(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(s || ""));
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - PROV_TZ_MS : NaN;
+}
+
 function siteOf(base) {
   try {
     const u = new URL(base);
