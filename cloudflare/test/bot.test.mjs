@@ -115,6 +115,11 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
       }
       if (action === "getStatus") return text(pm.status[p.get("id")] || "STATUS_WAIT_CODE");
     }
+    if (url.startsWith("https://open.er-api.com/")) { // ψεύτικες ισοτιμίες (₽ ανά $)
+      w.fxCalls = (w.fxCalls || 0) + 1;
+      if (w.fxDown) return json({ result: "error", "error-type": "down" }, 500);
+      return json({ result: "success", rates: { USD: 1, RUB: w.rub ?? 80 } });
+    }
     const method = url.split("/").pop();
     const body = JSON.parse(init.body);
     if (method === "sendMessage") { w.sent.push(body); return json({ ok: true, result: { message_id: w.sent.length, chat: { id: 555 }, date: w.clock / 1000 } }); }
@@ -1030,7 +1035,7 @@ test("πάροχοι: /check ανά πάροχο, κουμπιά για όλου
   w.act20 = [0.15, 100];
   await w.type("/check");
   const m = w.last();
-  assert.match(m.text, /🟢 Διαθέσιμοι τώρα\nHeroSMS\n• 20 λεπτά — 100 αριθμοί · \$0\.15\n• 7 ημέρες — 50 αριθμοί · \$0\.4\nSMS-Man\n• 20 λεπτά — 25000 αριθμοί · 49₽ \(≈\$0\.61\d?\) ⚠️\n5sim\n• 20 λεπτά — 110 αριθμοί · \$0\.56 ⚠️/);
+  assert.match(m.text, /🟢 Διαθέσιμοι τώρα\nHeroSMS\n• 20 λεπτά — 100 αριθμοί · \$0\.15\n• 7 ημέρες — 50 αριθμοί · \$0\.4\nSMS-Man\n• 20 λεπτά — 25000 αριθμοί · \$0\.61\d? ⚠️\n5sim\n• 20 λεπτά — 110 αριθμοί · \$0\.56 ⚠️/);
   assert.match(m.text, /⚪ Χωρίς αριθμούς: HeroSMS: 1 ημέρα, 3 ημέρες, 14 ημέρες, 30 ημέρες\n/);
   assert.match(m.text, /🔔 Ειδοποίηση για: HeroSMS · 7 ημέρες/);
   assert.deepEqual(w.buttons(m), ["p|ot:129:", "p|ot:129:168", "p|smsman/ot:129:", "p|fivesim/ot:129:", "o", "cmp", "m"]);
@@ -1045,7 +1050,8 @@ test("πάροχοι: 📈 Σύγκριση τιμών – φθηνότερος 
   await w.press("cmp");
   const c = w.edits.at(-1);
   assert.match(c.text, /^📈 Σύγκριση τιμών – Any other – Greece/);
-  assert.match(c.text, /⏱ 20 λεπτά\n🥇 HeroSMS — \$0\.15 · 100 αριθμοί\n🥈 5sim — \$0\.56 · 110 αριθμοί ⚠️\n🥉 SMS-Man — 49₽ \(≈\$0\.61\d?\) · 25000 αριθμοί ⚠️/);
+  assert.match(c.text, /⏱ 20 λεπτά\n🥇 HeroSMS — \$0\.15 · 100 αριθμοί\n🥈 5sim — \$0\.56 · 110 αριθμοί ⚠️\n🥉 SMS-Man — \$0\.61\d? · 25000 αριθμοί ⚠️/);
+  assert.doesNotMatch(c.text, /₽/, "όλα σε $");
   assert.match(c.text, /⏱ 7 ημέρες \(μόνο HeroSMS\)\n🥇 HeroSMS — \$0\.4 · 50 αριθμοί/);
   assert.match(c.text, /\n\n⚪ Χωρίς αριθμούς: 1 ημέρα, 3 ημέρες, 14 ημέρες, 30 ημέρες\n\n/);
   assert.doesNotMatch(c.text, /⏱ 1 ημέρα/);
@@ -1067,13 +1073,14 @@ test("πάροχοι: αγορά από SMS-Man (όριο 3 ανοιχτών) κ
   const w = world({ offer: null, providers: true });
   const sm = w.provMocks.smsman;
   await w.press("p|smsman/ot:129:");
-  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – 49₽ \(≈\$0\.61\d?\) ανά αριθμό \(πάνω από \$0\.50\)/);
-  assert.match(w.last().text, /🛒 SMS-Man · Any other – Greece – 20 mins\nΔιαθέσιμοι: 25000 αριθμοί · 49₽/);
+  assert.match(w.last().text, /^⚠️⚠️ ΠΡΟΣΟΧΗ: ΑΚΡΙΒΗ ΤΙΜΗ – \$0\.61\d? ανά αριθμό \(πάνω από \$0\.50\)/);
+  assert.match(w.last().text, /🛒 SMS-Man · Any other – Greece – 20 mins\nΔιαθέσιμοι: 25000 αριθμοί · \$0\.61\d? ο καθένας/);
   await w.press("b|smsman/ot:129:|5");
   const prep = w.last().text;
   assert.match(prep, /Αγορά 3 αριθμών/);
-  assert.match(prep, /Τιμή: ~49₽ \(≈\$0\.61\d?\) \/ αριθμό → σύνολο ~147\.00₽ \(≈\$1\.84\)/);
-  assert.match(prep, /Υπόλοιπο SMS-Man: 956\.50₽/);
+  assert.match(prep, /Τιμή: ~\$0\.61\d? \/ αριθμό → σύνολο ~\$1\.84\nΤα ποσά του SMS-Man μετατρέπονται σε \$ με τη σημερινή ισοτιμία/);
+  assert.match(prep, /Υπόλοιπο SMS-Man: \$11\.96\n/);
+  assert.doesNotMatch(prep, /₽/);
   assert.match(prep, /Το SMS-Man επιτρέπει έως 3 ανοιχτούς αριθμούς/);
   assert.deepEqual(w.buttons(w.last()), ["c|smsman/ot:129:|3", "x"]);
   assert.equal(sm.calls.includes("getNumber"), false, "καμία αγορά πριν την επιβεβαίωση");
@@ -1130,23 +1137,53 @@ test("πάροχοι: ειδοποιήσεις, αλλαγή τιμής, όρι�
   assert.doesNotMatch(w.last().text, /ΠΡΟΣΟΧΗ/, "κάτω από το όριο");
   // Όριο για SMS-Man σε $ (οι τιμές του σε ₽ μετατρέπονται).
   await w.press("l|smsman/ot:129:");
-  assert.match(w.last().text, /Όριο προειδοποίησης για SMS-Man · 20 λεπτά[\s\S]*ισοτιμία 1₽ ≈ \$0\.0125/);
+  assert.match(w.last().text, /Όριο προειδοποίησης για SMS-Man · 20 λεπτά[\s\S]*μετατρέπονται σε \$ με τη σημερινή ισοτιμία/);
   await w.type("0.70");
   assert.match(w.last().text, /SMS-Man · 20 λεπτά · ⚠️ πάνω από \$0\.70/);
   await w.press("p|smsman/ot:129:");
-  assert.doesNotMatch(w.last().text, /ΠΡΟΣΟΧΗ/, "49₽ ≈ $0.61 < $0.70");
+  assert.doesNotMatch(w.last().text, /ΠΡΟΣΟΧΗ/, "$0.61 < $0.70");
   await w.type("/warn fivesim όχι");
   assert.match(w.last().text, /5sim · 20 λεπτά · χωρίς ⚠️/);
-  // Υπόλοιπα όλων· ένας πάροχος εκτός λειτουργίας δεν κρύβει τους άλλους.
+  // Υπόλοιπα όλων σε $ και σύνολο (956.50₽ / 80 = $11.96).
+  await w.type("/balance");
+  assert.equal(w.last().text, "💰 Υπόλοιπα\n• HeroSMS: $16.09\n• SMS-Man: $11.96\n• 5sim: $13.00\n💵 Σύνολο: $41.05");
+  await w.type("/menu");
+  assert.match(w.last().text, /^🤖 Αριθμοί SMS – Any other – Greece\n\n💰 Υπόλοιπα:\n• HeroSMS: \$16\.09\n• SMS-Man: \$11\.96\n• 5sim: \$13\.00\n💵 Σύνολο: \$41\.05\n/);
+  // Ένας πάροχος εκτός λειτουργίας δεν κρύβει τους άλλους· το σύνολο λέει ποιος λείπει.
   w.provMocks.smsman.down = true;
   await w.type("/balance");
-  assert.match(w.last().text, /^💰 Υπόλοιπα\n• HeroSMS: \$16\.09\n• SMS-Man: — \(HTTP_403\)\n• 5sim: \$13\.00$/);
-  await w.type("/menu");
-  assert.match(w.last().text, /^🤖 Αριθμοί SMS – Any other – Greece\n\n💰 Υπόλοιπα:\n• HeroSMS: \$16\.09/);
+  assert.equal(w.last().text, "💰 Υπόλοιπα\n• HeroSMS: $16.09\n• SMS-Man: — (HTTP_403)\n• 5sim: $13.00\n💵 Σύνολο: $29.09 (χωρίς SMS-Man)");
   // Ο έλεγχος συνεχίζει για τους άλλους όταν ένας πάροχος πέφτει.
   await w.press("w|smsman/ot:129:");
   fs.cost = 0.3;
   await w.bot.cron();
   assert.match(w.last().text, /Αλλαγή τιμής στο 5sim/);
   assert.equal(await w.storage.get("errorStreak"), 1);
+});
+
+test("πάροχοι: σημερινή ισοτιμία για τα ρούβλια, μία φορά ανά 12 ώρες, με εφεδρεία", async () => {
+  const w = world({ offer: null, providers: true });
+  w.rub = 100; // 1$ = 100₽ -> 49₽ = $0.49 (κάτω από το όριο $0.50)
+  await w.type("/check");
+  assert.match(w.last().text, /SMS-Man\n• 20 λεπτά — 25000 αριθμοί · \$0\.49\n/);
+  await w.type("/balance");
+  assert.match(w.last().text, /• SMS-Man: \$9\.57\n/); // 956.50 / 100
+  await w.bot.cron();
+  assert.equal(w.fxCalls, 1, "η ισοτιμία δεν ζητιέται σε κάθε μήνυμα");
+  // Μετά από 12 ώρες ανανεώνεται.
+  w.clock += 12 * 3600_000; w.rub = 50;
+  await w.type("/check");
+  assert.equal(w.fxCalls, 2);
+  assert.match(w.last().text, /SMS-Man\n• 20 λεπτά — 25000 αριθμοί · \$0\.98 ⚠️/);
+  // Η υπηρεσία ισοτιμιών πέφτει: κρατά την τελευταία, ξαναδοκιμάζει μετά από 1 ώρα.
+  w.clock += 12 * 3600_000; w.fxDown = true;
+  await w.type("/check");
+  assert.match(w.last().text, /· \$0\.98 ⚠️/);
+  await w.type("/check");
+  assert.equal(w.fxCalls, 3, "όχι νέα προσπάθεια πριν περάσει 1 ώρα");
+  // Χωρίς καμία ισοτιμία ποτέ: χρησιμοποιεί τη «rate» των ρυθμίσεων (0.0125).
+  const w2 = world({ offer: null, providers: true });
+  w2.fxDown = true;
+  await w2.type("/check");
+  assert.match(w2.last().text, /SMS-Man\n• 20 λεπτά — 25000 αριθμοί · \$0\.61\d? ⚠️/);
 });

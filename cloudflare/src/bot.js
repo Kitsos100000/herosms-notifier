@@ -27,6 +27,11 @@ const LIVE_EVERY_MS = 5000;   // live SMS 20 λεπτών: κάθε πόσο ρ�
 const LIVE_BUDGET = 30;       // κλήσεις ανά γύρο live (μαζί με τα μηνύματα Telegram), κάτω από το όριο 50
 const SHORT_MS = 20 * 60 * 1000; // διάρκεια αριθμού 20 λεπτών στους άλλους παρόχους
 const UA = { "User-Agent": "herosms-notifier/1.0" };
+// Ισοτιμίες για να φαίνονται όλα σε $ (π.χ. SMS-Man σε ρούβλια). Δωρεάν, χωρίς κλειδί, ενημερώνεται μία φορά τη μέρα.
+const FX_URL = "https://open.er-api.com/v6/latest/USD";
+const FX_TTL = 12 * 60 * 60 * 1000;
+const FX_RETRY = 60 * 60 * 1000;
+const CUR_CODES = { "₽": "RUB", "€": "EUR", "£": "GBP", "₴": "UAH", "₸": "KZT" };
 
 export class HeroError extends Error {
   constructor(title, details = "") {
@@ -97,6 +102,7 @@ export class Bot {
         return {
           id: String(p.id), name: String(p.name || p.id), base: String(p.base).replace(/\/+$/, ""), key: String(p.key),
           cur, rate: Number(p.rate) > 0 ? Number(p.rate) : cur === "$" ? 1 : null,
+          code: cur === "$" ? "USD" : String(p.code || CUR_CODES[cur] || "").toUpperCase() || null,
           service: p.service ?? null, country: p.country ?? null,
           maxOpen: Number(p.maxOpen) > 0 ? Number(p.maxOpen) : null, site: p.site || siteOf(p.base),
         };
@@ -123,28 +129,59 @@ export class Bot {
     return p;
   }
 
-  /** Ποσό στο νόμισμα του παρόχου: $0.15, 49₽ */
+  /** $ ανά μονάδα του νομίσματος του παρόχου: σημερινή ισοτιμία (loadFx), αλλιώς η «rate» των ρυθμίσεων. */
+  rateOf(p) {
+    if (!p || p.cur === "$") return 1;
+    return this.fxCache?.rates?.[p.code] || p.rate || null;
+  }
+
+  /** Φέρνει τις ισοτιμίες (μία φορά ανά FX_TTL), μόνο αν κάποιος πάροχος δεν είναι σε $. Σφάλμα: κρατά τις παλιές. */
+  async loadFx() {
+    const codes = [...new Set(this.providers().filter(p => p.cur !== "$" && p.code).map(p => p.code))];
+    if (!codes.length) return;
+    let fx = this.fxCache || (await this.storage.get("fx")) || { at: 0, tried: 0, rates: {} };
+    const fresh = this.now() - fx.at < FX_TTL && codes.every(c => fx.rates[c]);
+    if (!fresh && this.now() - (fx.tried || 0) >= FX_RETRY) {
+      fx = { ...fx, tried: this.now() };
+      try {
+        const r = await this.fetch(FX_URL, { headers: UA });
+        const d = await r.json();
+        if (d?.result !== "success") throw new Error("FX " + (d?.["error-type"] || r.status));
+        const rates = {};
+        for (const c of codes) if (Number(d.rates?.[c]) > 0) rates[c] = 1 / Number(d.rates[c]);
+        fx = { at: this.now(), tried: this.now(), rates: { ...fx.rates, ...rates } };
+      } catch (e) {
+        console.log("ισοτιμίες:", e.message);
+      }
+      await this.storage.put("fx", fx);
+    }
+    this.fxCache = fx;
+  }
+
+  /** Ποσό σε $ (τα άλλα νομίσματα μετατρέπονται). Κείμενο με 2 δεκαδικά (υπόλοιπο/σύνολο) μένει με 2 δεκαδικά. */
   money(prov, x) {
-    const cur = prov ? (this.provider(prov)?.cur ?? "$") : "$";
-    const v = typeof x === "string" ? x : String(Number(x));
-    return cur === "$" ? `$${v}` : `${v}${cur}`;
+    const p = prov ? this.provider(prov) : null;
+    const rate = this.rateOf(p);
+    if (!p || p.cur === "$" || !rate) {
+      const v = typeof x === "string" ? x : String(Number(x));
+      return !p || p.cur === "$" ? `$${v}` : `${v}${p.cur}`; // χωρίς ισοτιμία: όπως το δίνει ο πάροχος
+    }
+    const u = Number(x) * rate;
+    return `$${typeof x === "string" ? fix2(u) : round3(u)}`;
   }
 
   /** Τιμή σε $ για σύγκριση/προειδοποίηση (null αν δεν ξέρουμε την ισοτιμία). */
   usdOf(key, price) {
     const { prov } = Bot.parseKey(key);
     if (!prov) return Number(price);
-    const rate = this.provider(prov)?.rate;
+    const rate = this.rateOf(this.provider(prov));
     return rate ? Number(price) * rate : null;
   }
 
-  /** «$0.15» ή «49₽ (≈$0.61)» */
+  /** «$0.15» – πάντα σε $ */
   priceStr(key, price) {
     const { prov } = Bot.parseKey(key);
-    if (!prov) return `$${price}`;
-    const s = this.money(prov, price);
-    const u = this.usdOf(key, price);
-    return this.provider(prov)?.cur === "$" || u == null ? s : `${s} (≈$${round3(u)})`;
+    return prov ? this.money(prov, price) : `$${price}`;
   }
 
   /** Διεύθυνση του παρόχου για το μήνυμα ειδοποίησης. */
@@ -669,8 +706,8 @@ export class Bot {
     const now = this.warnLimit(c.key, await this.warnMap());
     const p = this.provider(c.prov);
     const conv = p && p.cur !== "$"
-      ? (p.rate ? `\n(Οι τιμές του ${p.name} είναι σε ${p.cur}· συγκρίνονται σε $ με ισοτιμία 1${p.cur} ≈ $${p.rate}.)`
-        : `\n(Οι τιμές του ${p.name} είναι σε ${p.cur} χωρίς ισοτιμία σε $: η προειδοποίηση δεν ενεργοποιείται.)`)
+      ? (this.rateOf(p) ? `\n(Οι τιμές του ${p.name} μετατρέπονται σε $ με τη σημερινή ισοτιμία.)`
+        : `\n(Δεν βρέθηκε ισοτιμία σε $ για το ${p.name}: η προειδοποίηση δεν ενεργοποιείται.)`)
       : "";
     await this.send(`✏️ Όριο προειδοποίησης για ${c.name} (τώρα: ${now == null ? "χωρίς" : `$${usd(now)}`})\n` +
       "Γράψε την τιμή σε $, π.χ. 0.50. Πάνω από αυτήν το μήνυμα θα έχει ⚠️ ΠΡΟΣΟΧΗ.\n" +
@@ -704,6 +741,7 @@ export class Bot {
 
   /** Διάγνωση: φτάνει το HeroSMS; (χωρίς να αλλάζει τίποτα) */
   async health() {
+    await this.loadFx().catch(() => {});
     const out = { errorStreak: (await this.storage.get("errorStreak")) || 0, sent: (await this.storage.get("sent")) || {} };
     try {
       out.balance = await this.getBalance();
@@ -712,6 +750,7 @@ export class Bot {
       for (const key of out.watch) {
         try { out.offers[key] = await this.offerFor(key); } catch (e) { out.offers[key] = `σφάλμα: ${e.message}`; }
       }
+      out.fx = this.fxCache ? { ...this.fxCache.rates, at: new Date(this.fxCache.at).toISOString() } : null;
       out.providers = {};
       for (const p of this.providers()) {
         try { out.providers[p.id] = await this.balanceFor(p.id); } catch (e) { out.providers[p.id] = `σφάλμα: ${e.message}`; }
@@ -727,6 +766,7 @@ export class Bot {
   // ------------------------------------------------------------ έλεγχος κάθε λεπτό (cron)
 
   async cron() {
+    await this.loadFx().catch(() => {});
     const sent = (await this.storage.get("sent")) || {};
     const prices = (await this.storage.get("prices")) || {};
     let changed = false, error = null;
@@ -795,6 +835,7 @@ export class Bot {
     if (upd.update_id <= last) return;
     await this.storage.put("lastUpdate", upd.update_id);
     try {
+      await this.loadFx().catch(() => {});
       await this.handle(upd);
     } catch (e) {
       console.log("σφάλμα update:", e.message);
@@ -959,17 +1000,22 @@ export class Bot {
     return msg ? this.edit(msg, text, rows) : this.send(text, rows);
   }
 
-  /** «• HeroSMS: $52.09» για κάθε πάροχο (ένα σφάλμα δεν κρύβει τους υπόλοιπους). */
+  /** «• HeroSMS: $52.09» για κάθε πάροχο και «💵 Σύνολο» σε $ (ένα σφάλμα δεν κρύβει τους υπόλοιπους). */
   async balanceLines() {
-    const lines = [];
+    const lines = [], missing = [];
+    let total = 0;
     for (const prov of [null, ...this.providers().map(p => p.id)]) {
       try {
         const b = await this.balanceFor(prov);
         lines.push(`• ${this.provName(prov)}: ${prov ? this.money(prov, b.toFixed(2)) : `$${b.toFixed(2)}`}`);
+        const rate = prov ? this.rateOf(this.provider(prov)) : 1;
+        if (rate) total += b * rate; else missing.push(this.provName(prov));
       } catch (e) {
         lines.push(`• ${this.provName(prov)}: — (${e.title || e.message})`);
+        missing.push(this.provName(prov));
       }
     }
+    lines.push(`💵 Σύνολο: $${fix2(total)}${missing.length ? ` (χωρίς ${missing.join(", ")})` : ""}`);
     return lines.join("\n");
   }
 
@@ -1052,10 +1098,11 @@ export class Bot {
     if (n <= 0) return this.send(`💸 Δεν φτάνει το υπόλοιπο (${m(balance.toFixed(2))}) ούτε για έναν αριθμό (${m(price)}).`);
     const d = demo ? "|d" : "";
     const total = (price * n).toFixed(2);
-    const totalUsd = p && p.cur !== "$" && p.rate ? ` (≈$${(price * n * p.rate).toFixed(2)})` : "";
+    const converted = p && p.cur !== "$" && this.rateOf(p)
+      ? `Τα ποσά του ${p.name} μετατρέπονται σε $ με τη σημερινή ισοτιμία.\n` : "";
     const text = this.priceWarning(price, this.warnLimit(key, await this.warnMap()), key) + (demo ? "🧪 DEMO – η αγορά θα είναι εικονική\n" : "") +
       `🛒 Αγορά ${n} αριθμών\n${await this.label(key)}\n` +
-      `Τιμή: ~${this.priceStr(key, price)} / αριθμό → σύνολο ~${m(total)}${totalUsd}\n` +
+      `Τιμή: ~${this.priceStr(key, price)} / αριθμό → σύνολο ~${m(total)}\n` + converted +
       `Υπόλοιπο${this.multi() ? ` ${this.provName(prov)}` : ""}: ${m(balance.toFixed(2))}\n` + (notes.length ? notes.join("\n") + "\n" : "") +
       (p ? "Η τελική τιμή ορίζεται από τον πάροχο τη στιγμή της αγοράς. Τα SMS έρχονται live εδώ.\n" : "") +
       "\nΕπιβεβαιώνεις; (λήγει σε 5 λεπτά)";
@@ -1080,6 +1127,7 @@ export class Bot {
    * ή έναν γύρο live SMS. Όταν υπάρχουν και τα δύο, εναλλάσσονται.
    */
   async alarm() {
+    await this.loadFx().catch(() => {});
     const busy = async () => !!((await this.storage.get("job")) || (await this.storage.get("fin")) || (await this.storage.get("report")));
     const live = await this.storage.get("live");
     const liveDue = !!live && this.now() >= (live.next || 0);
@@ -1627,7 +1675,12 @@ function usd(n) {
   return Math.abs(c - Math.round(c)) < 1e-9 ? Number(n).toFixed(2) : String(Number(n));
 }
 
-/** 0.6125 -> '0.613' (για το «≈$» μιας μετατροπής) */
+/** 9.565 -> '9.57' (χωρίς το λάθος του toFixed σε δεκαδικούς float) */
+function fix2(n) {
+  return (Math.round(Number(n) * 100 + 1e-7) / 100).toFixed(2);
+}
+
+/** 0.6125 -> '0.613' (για τιμή που μετατράπηκε σε $) */
 function round3(n) {
   return String(Math.round(Number(n) * 1000) / 1000);
 }
