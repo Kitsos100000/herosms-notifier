@@ -27,6 +27,9 @@ const LIVE_EVERY_MS = 5000;   // live SMS 20 λεπτών: κάθε πόσο ρ�
 const LIVE_BUDGET = 30;       // κλήσεις ανά γύρο live (μαζί με τα μηνύματα Telegram), κάτω από το όριο 50
 const PRICE_CHECK_EVERY = 5;  // κατά την αγορά: έλεγχος τιμής πριν από κάθε 5 αριθμούς
 const PRICE_EPS = 1e-9;
+const HIST_DAYS = 30;         // όσες ημέρες δίνει το HeroSMS στο ιστορικό του
+const HERO_HISTORY_TZ_MS = 3 * 3600_000; // το φίλτρο ημερομηνιών του ιστορικού HeroSMS είναι σε ώρα Μόσχας
+const HIST_SHOW = 45;        // ημέρες ανά πάροχο στο μήνυμα (οι παλαιότερες συνοψίζονται)
 const SHORT_MS = 20 * 60 * 1000; // διάρκεια αριθμού 20 λεπτών στους άλλους παρόχους
 const UA = { "User-Agent": "herosms-notifier/1.0" };
 // Ισοτιμίες για να φαίνονται όλα σε $ (π.χ. SMS-Man σε ρούβλια). Δωρεάν, χωρίς κλειδί, ενημερώνεται μία φορά τη μέρα.
@@ -812,6 +815,10 @@ export class Bot {
       await this.storage.put("prices", prices);
     }
     await this.trackErrors(error);
+    // Μία φορά τη μέρα: αθόρυβη αποθήκευση του ιστορικού HeroSMS (κρατά μόνο 30 ημέρες).
+    if (this.now() - ((await this.storage.get("histAuto")) || 0) >= 86400_000 && !(await this.storage.get("hist"))) {
+      await this.startHistory(null, true).catch(e => console.log("ιστορικό:", e.message));
+    }
   }
 
   /** Μετράει συνεχόμενα σφάλματα· ειδοποιεί μία φορά όταν χαλάσει και μία όταν ξαναδουλέψει. */
@@ -867,6 +874,7 @@ export class Bot {
       if (kind === "p") return this.pickCategory(key);
       if (kind === "o") return this.manualCheck(msg);
       if (kind === "cmp") return this.showCompare(msg);
+      if (kind === "hi") return this.startHistory(msg);
       if (kind === "al") return this.showAlerts(msg);
       if (kind === "m") return this.mainMenu(msg);
       if (kind === "n") return this.numbersMenu(msg);
@@ -922,6 +930,10 @@ export class Bot {
     if (command === "/list") return this.startReport("list");
     if (command === "/clean" || text === CLEAN_TEXT) return this.startReport("clean");
     if (command === "/scan") return this.startReport("scan", args.join(" ") || this.env.SCAN_SENDER || DEFAULT_SENDER);
+    if (command === "/history") {
+      await this.storage.delete("ask");
+      return this.startHistory();
+    }
     if (command === "/compare") {
       await this.storage.delete("ask");
       return this.showCompare();
@@ -997,7 +1009,7 @@ export class Bot {
         ? [{ text: "🔍 Διαθέσιμοι & αγορά", callback_data: "o" }, { text: "📈 Σύγκριση τιμών", callback_data: "cmp" }]
         : [{ text: "🔍 Διαθέσιμοι & αγορά", callback_data: "o" }],
       [{ text: "📱 Οι αριθμοί μου", callback_data: "n" }, { text: "🔔 Ειδοποιήσεις", callback_data: "al" }],
-      [{ text: "❓ Βοήθεια", callback_data: "h" }],
+      [{ text: "📒 Ιστορικό εξόδων", callback_data: "hi" }, { text: "❓ Βοήθεια", callback_data: "h" }],
     ];
     return msg ? this.edit(msg, text, rows) : this.send(text, rows);
   }
@@ -1063,6 +1075,7 @@ export class Bot {
       "/list · /clean · /scan [ΑΠΟΣΤΟΛΕΑΣ] · /complete 350-400 · /balance\n" +
       "/warn 7 0.60 · /warn όλα 0.50 · /warn 3 όχι\n" +
       (this.multi() ? "/compare – σύγκριση τιμών όλων των παρόχων\n" : "") +
+      "/history – ιστορικό εξόδων ανά πάροχο και ημέρα\n" +
       "/demo – δοκιμή με εικονικές αγορές (/demo 0.60: με άλλη τιμή)\n\n" +
       "🔔 Ειδοποίηση έρχεται όταν βγουν διαθέσιμοι και σε κάθε αλλαγή τιμής, για όσες διάρκειες έχεις ✅. " +
       `Αν η τιμή ξεπερνά το όριο της διάρκειας (αρχικά $${usd(this.priceWarnLimit())}), το μήνυμα ξεκινά με ⚠️ ΠΡΟΣΟΧΗ.\n` +
@@ -1128,6 +1141,11 @@ export class Bot {
     }
     const job = { key, n, demo, bought: [], stop: null, maxPrice: demo ? null : Number(maxPrice), checkedAt: -1,
       msg: { chat: { id: msg.chat.id }, message_id: msg.message_id } };
+    // Άλλοι πάροχοι δεν λένε πόσο χρέωσαν: το ιστορικό εξόδων κρατά τη διαφορά υπολοίπου πριν/μετά.
+    const { prov } = Bot.parseKey(key);
+    if (prov && !demo) {
+      try { job.balBefore = await this.balanceFor(prov); } catch { job.balBefore = null; }
+    }
     await this.storage.put("job", job);
     await this.edit(job.msg, `⏳ Αγορά ${n} αριθμών σε εξέλιξη… 0/${n}\n${await this.label(key)}`);
     await this.storage.setAlarm(this.now());
@@ -1139,7 +1157,8 @@ export class Bot {
    */
   async alarm() {
     await this.loadFx().catch(() => {});
-    const busy = async () => !!((await this.storage.get("job")) || (await this.storage.get("fin")) || (await this.storage.get("report")));
+    const busy = async () => !!((await this.storage.get("job")) || (await this.storage.get("fin")) ||
+      (await this.storage.get("report")) || (await this.storage.get("hist")));
     const live = await this.storage.get("live");
     const liveDue = !!live && this.now() >= (live.next || 0);
     if (liveDue && (!(await busy()) || this.lastStepWasWork)) {
@@ -1149,7 +1168,8 @@ export class Bot {
       this.lastStepWasWork = true;
       (await this.storage.get("job")) ? await this.purchaseStep()
         : (await this.storage.get("fin")) ? await this.finishStep()
-        : await this.reportStep();
+        : (await this.storage.get("report")) ? await this.reportStep()
+        : await this.historyStep();
     }
     if (await busy()) {
       await this.storage.setAlarm(this.now()); // συνέχεια στο επόμενο βήμα
@@ -1467,6 +1487,7 @@ export class Bot {
     console.log(`αγορά ${job.key}: ${job.bought.length}/${job.n} ${job.demo ? "(demo)" : ""} ${job.stop || ""}`);
     // 20 λεπτά: ζωντανή αναμονή SMS, κάθε κωδικός έρχεται στο Telegram μόλις φτάσει.
     if (!hours && !job.demo && job.bought.length) await this.startLive(job.bought, prov);
+    if (prov && !job.demo && job.bought.length) await this.recordSpend(job);
     // Σταμάτησε λόγω τιμής (ή δεν ελέγχθηκε η τιμή): ρωτά αν θα συνεχίσει. Η συνέχεια περνά από νέα επιβεβαίωση.
     if (job.paused && !job.demo) {
       const sent = (await this.storage.get("sent")) || {};
@@ -1500,6 +1521,158 @@ export class Bot {
       sent[job.key] = this.now(); // ο αυτόματος έλεγχος να μην ξαναστείλει την ίδια ειδοποίηση
       await this.storage.put("sent", sent);
     }
+  }
+
+  // ------------------------------------------------------------ 📒 ιστορικό εξόδων
+  // HeroSMS: χρεώσεις ανά ημέρα από τον ίδιο τον πάροχο (δίνει μόνο 30 ημέρες· το bot κρατά όσες διαβάζει).
+  // Άλλοι πάροχοι: δεν δίνουν ιστορικό, οπότε το bot καταγράφει κάθε αγορά που κάνει (διαφορά υπολοίπου).
+
+  /** Αγορά από άλλον πάροχο: πόσο κόστισε σε $ (διαφορά υπολοίπου, αλλιώς πλήθος × τιμή επιβεβαίωσης). */
+  async recordSpend(job) {
+    const { prov } = Bot.parseKey(job.key);
+    let native = null;
+    if (job.balBefore != null) {
+      try {
+        const d = job.balBefore - (await this.balanceFor(prov));
+        if (d >= 0) native = d;
+      } catch { /* εκτίμηση παρακάτω */ }
+    }
+    const est = native == null;
+    if (est) native = job.bought.length * (job.maxPrice || 0);
+    const rate = this.rateOf(this.provider(prov));
+    const spend = (await this.storage.get("spend")) || {};
+    const e = ((spend[prov] ||= {})[athensDay(this.now())] ||= { usd: 0, n: 0, est: false });
+    e.usd += rate ? native * rate : 0;
+    e.n += job.bought.length;
+    if (est || !rate) e.est = true;
+    await this.storage.put("spend", spend);
+    if (!(await this.storage.get("spendSince"))) await this.storage.put("spendSince", athensDay(this.now()));
+  }
+
+  /** «📒 Ιστορικό εξόδων»: διαβάζει τις ημέρες του HeroSMS σε βήματα (alarm) και μετά στέλνει τη σύνοψη. */
+  async startHistory(msg = null, silent = false) {
+    const running = await this.storage.get("hist");
+    if (running && !running.silent) return this.send("⏳ Το ιστορικό ετοιμάζεται ήδη. Περίμενε λίγο.");
+    if (!(await this.storage.get("spendSince"))) await this.storage.put("spendSince", athensDay(this.now()));
+    const text = "⏳ Διαβάζω το ιστορικό εξόδων…";
+    let m = null;
+    if (silent) {
+      // Αποθήκευση μία φορά τη μέρα από τον αυτόματο έλεγχο, χωρίς μήνυμα: έτσι δεν χάνεται καμία ημέρα.
+    } else if (msg) {
+      await this.edit(msg, text);
+      m = { chat: { id: msg.chat.id }, message_id: msg.message_id };
+    } else {
+      const s = await this.send(text);
+      m = { chat: { id: s.chat.id }, message_id: s.message_id };
+    }
+    // Ζητά μόνο όσες ημέρες δεν έχει ήδη, και πάντα τις 2 τελευταίες (αλλάζουν ακόμα).
+    const saved = (await this.storage.get("heroDays")) || {};
+    const today = athensDay(this.now());
+    const days = [];
+    for (let i = 0; i < HIST_DAYS; i++) {
+      const day = dayShift(today, -i);
+      if (i < 2 || !saved[day] || saved[day].partial) days.push(day);
+    }
+    await this.storage.put("hist", { msg: m, days, i: 0, err: null, silent });
+    await this.storage.put("histAuto", this.now());
+    await this.storage.setAlarm(this.now());
+  }
+
+  /** Ένα βήμα: έως STEP_BUDGET ημέρες από το HeroSMS. Επιστρέφει true αν μένουν κι άλλες. */
+  async historyStep() {
+    const h = await this.storage.get("hist");
+    if (!h) return false;
+    const saved = (await this.storage.get("heroDays")) || {};
+    const oldest = this.now() - HIST_DAYS * 86400_000 + 10 * 60_000; // το HeroSMS δεν δίνει πιο παλιά από 30 ημέρες
+    let calls = 0;
+    while (h.i < h.days.length && calls < STEP_BUDGET && !h.err) {
+      const day = h.days[h.i];
+      const start = athensMidnight(day);
+      const from = Math.max(start, oldest);
+      const to = Math.min(athensMidnight(dayShift(day, 1)), this.now());
+      if (from < to) {
+        try {
+          // Το HeroSMS διαβάζει from/to ως ώρα Μόσχας (UTC+3), παρότι γράφονται με «Z» (έλεγχος 12/2026).
+          const d = await this.heroV1("/activations/history",
+            { from: isoS(from + HERO_HISTORY_TZ_MS), to: isoS(to + HERO_HISTORY_TZ_MS), size: 1, page: 1 });
+          calls++;
+          saved[day] = {
+            usd: Number(d?.totals?.sum || 0), n: Number(d?.meta?.total || 0), ok: Number(d?.totals?.successCount || 0),
+            ...(from > start ? { partial: true } : {}),
+          };
+        } catch (e) {
+          h.err = e.message;
+          break;
+        }
+      }
+      h.i++;
+    }
+    await this.storage.put("heroDays", saved);
+    if (h.i < h.days.length && !h.err) {
+      await this.storage.put("hist", h);
+      if (!h.silent) await this.edit(h.msg, `⏳ Διαβάζω το ιστορικό εξόδων… ${h.i}/${h.days.length} ημέρες`);
+      return true;
+    }
+    await this.storage.delete("hist");
+    if (h.silent) {
+      if (h.err) console.log("ιστορικό (αυτόματο):", h.err);
+      return false;
+    }
+    await this.sendHistory(h);
+    return false;
+  }
+
+  /** Σύνολο ανά πάροχο, χρεώσεις ανά ημέρα, και σύνολο όλων σε $. */
+  async sendHistory(h) {
+    const heroDays = (await this.storage.get("heroDays")) || {};
+    const spend = (await this.storage.get("spend")) || {};
+    const since = await this.storage.get("spendSince");
+    const line = (day, e, extra = "") => `• ${fmtDay(day)}: $${fix2(e.usd)} · ${e.n} ${e.n === 1 ? "αριθμός" : "αριθμοί"}${extra}`;
+    const blocks = [];
+    let grand = 0;
+
+    // Μόνο ημέρες με χρέωση (ημέρες μόνο με ακυρωμένους αριθμούς κοστίζουν $0).
+    const hd = Object.keys(heroDays).filter(d => heroDays[d].usd > 0).sort().reverse();
+    const heroTotal = hd.reduce((s, d) => s + heroDays[d].usd, 0);
+    grand += heroTotal;
+    const shown = hd.slice(0, HIST_SHOW);
+    const older = hd.slice(HIST_SHOW);
+    let hero = `🦸 HeroSMS — σύνολο $${fix2(heroTotal)}${hd.length ? ` (${fmtDay(hd[hd.length - 1])} – ${fmtDay(hd[0])})` : ""}\n`;
+    hero += shown.length
+      ? shown.map(d => line(d, heroDays[d], (heroDays[d].ok ? ` (${heroDays[d].ok} με SMS)` : "") + (heroDays[d].partial ? " *" : ""))).join("\n")
+      : "• Καμία χρέωση στις ημέρες που υπάρχουν";
+    if (older.length) hero += `\n• …και ${older.length} παλαιότερες ημέρες: $${fix2(older.reduce((s, d) => s + heroDays[d].usd, 0))}`;
+    if (h?.err) hero += `\n⚠️ Δεν διαβάστηκαν όλες οι ημέρες: ${h.err}`;
+    blocks.push(hero);
+
+    let estimated = false;
+    for (const p of this.providers()) {
+      const s = spend[p.id] || {};
+      const ds = Object.keys(s).sort().reverse();
+      const tot = ds.reduce((a, d) => a + s[d].usd, 0);
+      grand += tot;
+      if (ds.some(d => s[d].est)) estimated = true;
+      blocks.push(`🏪 ${p.name} — σύνολο $${fix2(tot)}\n` + (ds.length
+        ? ds.slice(0, HIST_SHOW).map(d => line(d, s[d], s[d].est ? " ~" : "")).join("\n")
+        : `• Καμία αγορά από το bot${since ? ` (καταγραφή από ${fmtDay(since)})` : ""}`));
+    }
+
+    const notes = ["ℹ️ HeroSMS: οι χρεώσεις όπως τις δίνει ο πάροχος (οι ακυρωμένοι αριθμοί δεν χρεώνονται). " +
+      "Δίνει μόνο τις τελευταίες 30 ημέρες· το bot κρατά κάθε ημέρα που διαβάζει, έτσι το ιστορικό μεγαλώνει με τον καιρό."];
+    if (hd.some(d => heroDays[d].partial)) notes.push("* μόνο μέρος της ημέρας (όριο 30 ημερών του HeroSMS).");
+    if (this.multi()) {
+      notes.push("Άλλοι πάροχοι: δεν δίνουν ιστορικό στο API· μετράει το bot τις αγορές που κάνει το ίδιο " +
+        `(διαφορά υπολοίπου πριν/μετά${since ? `, από ${fmtDay(since)}` : ""}).`);
+    }
+    if (estimated) notes.push("~ = εκτίμηση από την τιμή επιβεβαίωσης.");
+
+    const head = `📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: $${fix2(grand)}`;
+    const rows = [[{ text: "🔄 Ανανέωση", callback_data: "hi" }, { text: "⬅️ Μενού", callback_data: "m" }]];
+    const text = [head, ...blocks, notes.join("\n")].join("\n\n");
+    if (text.length <= 3900) return this.edit(h.msg, text, rows);
+    await this.edit(h.msg, head);
+    for (const b of [...blocks, notes.join("\n")]) await this.send(b.length > 3900 ? b.slice(0, 3900) + "…" : b);
+    return this.send("📒 Τέλος ιστορικού", rows);
   }
 
   // ------------------------------------------------------------ live SMS για αριθμούς 20 λεπτών
@@ -1707,6 +1880,46 @@ function sameSender(from, sender) {
 function addMatch(rep, id, sms) {
   const list = (rep.matches[id] ||= []);
   if (!list.some(m => m.at === sms.at && m.text === sms.text)) list.push(sms);
+}
+
+/** Χρονική στιγμή -> '2026-12-03' (ημερομηνία Ελλάδας) */
+function athensDay(ts) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Athens", year: "numeric", month: "2-digit", day: "2-digit" })
+    .format(new Date(ts));
+}
+
+/** Πόσα ms μπροστά από το UTC είναι η ώρα Ελλάδας εκείνη τη στιγμή (2 ή 3 ώρες). */
+function athensOffset(ts) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Athens", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(new Date(ts)).map(x => [x.type, x.value]));
+  const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour) % 24, Number(p.minute));
+  return Math.round((asUtc - ts) / 60_000) * 60_000;
+}
+
+/** '2026-12-03' -> η στιγμή 00:00 ώρα Ελλάδας εκείνης της ημέρας */
+function athensMidnight(day) {
+  const [y, m, d] = day.split("-").map(Number);
+  const guess = Date.UTC(y, m - 1, d);
+  const first = guess - athensOffset(guess);
+  return guess - athensOffset(first);
+}
+
+/** ('2026-12-03', -1) -> '2026-12-02' */
+function dayShift(day, n) {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+/** '2026-12-03' -> '03/12' */
+function fmtDay(day) {
+  const [, m, d] = day.split("-");
+  return `${d}/${m}`;
+}
+
+/** ISO χωρίς χιλιοστά, όπως το θέλει το HeroSMS: 2026-12-03T10:00:00Z */
+function isoS(ts) {
+  return new Date(ts).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 /** '2026-10-21T18:03:34Z' -> '21/10 21:03' (ώρα Ελλάδας) */

@@ -12,7 +12,7 @@ function providerMocks() {
   const base = { calls: [], status: {}, open: 0, n: 0 };
   return {
     smsman: { ...base, calls: [], status: {}, base: "https://api.sms-man.test/stubs/handler_api.php", key: "sk", digit: "2",
-      balance: 956.5, count: 25000, maxOpen: 3, prices: m => ({ ot: { cost: "49.00", count: m.count } }) },
+      balance: 956.5, count: 25000, maxOpen: 3, charge: () => 49, prices: m => ({ ot: { cost: "49.00", count: m.count } }) },
     fivesim: { ...base, calls: [], status: {}, base: "https://api1.5sim.test/stubs/handler_api.php", key: "fk", digit: "3",
       balance: 13, plainBalance: true, count: 100, cost: 0.56,
       prices: m => ({ greece: { other: { virtual34: { cost: m.cost, count: m.count }, virtual4: { cost: 0.4, count: 0 }, virtual21: { cost: 0.62, count: 10 } } } }) },
@@ -41,6 +41,19 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
       w.v1calls++;
       assert.match(init.headers.Authorization, /^ApiKey /);
       assert.notEqual(init.method, "DELETE", "ποτέ ακύρωση (Cancel)");
+      if (new URL(url).pathname.endsWith("/activations/history")) {
+        // Όπως το πραγματικό: έως 2 εβδομάδες ανά αίτηση, όχι πιο παλιά από 30 ημέρες.
+        const q = new URL(url).searchParams;
+        // Όπως το πραγματικό: from/to σε ώρα Μόσχας (UTC+3) παρά το «Z».
+        const from = Date.parse(q.get("from")) - 3 * 3600_000, to = Date.parse(q.get("to")) - 3 * 3600_000;
+        assert.match(q.get("from"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+        assert.ok(to - from <= 14 * 86400_000 && from >= w.clock - 30 * 86400_000 && from < to, "έγκυρο διάστημα");
+        w.histCalls = (w.histCalls || 0) + 1;
+        if (w.histDown) return json({ title: "SERVER_ERROR", details: "x" }, 500);
+        const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Athens" }).format(new Date(from));
+        const [sum, total, ok] = w.heroHist?.[day] || [0, 0, 0];
+        return json({ data: [], totals: { sum, successCount: ok }, meta: { page: 1, size: 1, total } });
+      }
       const fin = new URL(url).pathname.match(/activations\/([^/]+)\/finish$/);
       if (fin) {
         assert.equal(init.method, "POST");
@@ -112,6 +125,7 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
         if (pm.maxOpen && pm.open >= pm.maxOpen) return text("NO_BALANCE");
         if (!pm.count) return text("NO_NUMBERS");
         pm.count--; pm.open++; pm.n++;
+        pm.balance = Math.round((pm.balance - (pm.charge?.(pm) ?? 0)) * 10000) / 10000;
         pm.onBuy?.(pm);
         return text(`ACCESS_NUMBER:${9000 + pm.n}:3069${String(pm.n).padStart(8, pm.digit)}`);
       }
@@ -570,7 +584,7 @@ test("μενού: λίγα κουμπιά, όλα μέσα από υπομενο
   await w.type("/menu");
   const m = w.last();
   assert.match(m.text, /^🤖 HeroSMS – Any other – Greece\n\n💰 Υπόλοιπο: \$16\.09\n🔔 Ειδοποίηση για: 7 ημέρες\n\nΤι θέλεις να κάνεις;$/);
-  assert.deepEqual(w.buttons(m), ["o", "n", "al", "h"]);
+  assert.deepEqual(w.buttons(m), ["o", "n", "al", "hi", "h"]);
   // Οι αριθμοί μου: ίδιο μήνυμα.
   await w.press("n");
   const nm = w.edits.at(-1);
@@ -1259,4 +1273,67 @@ test("αγορά: δεν μπορεί να ελεγχθεί η τιμή -> στ�
   assert.equal(fs.n, 5, "κανένας αριθμός στην ακριβότερη τιμή");
   assert.match(w.last().text, /από \$0\.56 σε \$0\.62 ανά αριθμό/);
   for (const m of Object.values(w.provMocks)) assert.ok(!m.calls.includes("setStatus"));
+});
+
+// ------------------------------------------------------------ 📒 ιστορικό εξόδων
+
+test("ιστορικό: HeroSMS ανά ημέρα από τον πάροχο, άλλοι από τις αγορές του bot, σύνολα", async () => {
+  const w = world({ offer: null, providers: true }); // ρολόι: 15/01/2027 10:00 ώρα Ελλάδας
+  w.heroHist = { "2027-01-15": [1.2, 8, 3], "2027-01-10": [106.69, 6784, 404], "2026-12-20": [5, 10, 2] };
+  // Μια αγορά 3 αριθμών από το SMS-Man (49₽ ο καθένας): καταγράφεται από τη διαφορά υπολοίπου.
+  await w.press("c|smsman/ot:129:|3|49");
+  await w.runAlarms();
+  assert.equal(w.provMocks.smsman.n, 3);
+  await w.type("/menu");
+  assert.ok(w.buttons(w.last()).includes("hi"), "κουμπί στο μενού");
+  await w.press("hi");
+  assert.match(w.edits.at(-1).text, /^⏳ Διαβάζω το ιστορικό εξόδων/);
+  await w.runAlarms();
+  assert.equal(w.histCalls, 30, "μία αίτηση ανά ημέρα, 30 ημέρες");
+  const h = w.edits.at(-1);
+  assert.match(h.text, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$114\.73\n\n/);
+  assert.match(h.text, /🦸 HeroSMS — σύνολο \$112\.89 \(20\/12 – 15\/01\)\n• 15\/01: \$1\.20 · 8 αριθμοί \(3 με SMS\)\n• 10\/01: \$106\.69 · 6784 αριθμοί \(404 με SMS\)\n• 20\/12: \$5\.00 · 10 αριθμοί \(2 με SMS\)\n\n/);
+  assert.match(h.text, /🏪 SMS-Man — σύνολο \$1\.84\n• 15\/01: \$1\.84 · 3 αριθμοί\n/);
+  assert.match(h.text, /🏪 5sim — σύνολο \$0\.00\n• Καμία αγορά από το bot \(καταγραφή από 15\/01\)/);
+  assert.doesNotMatch(h.text, /₽/);
+  assert.deepEqual(w.buttons(h), ["hi", "m"]);
+  // Δεύτερη φορά: ζητά μόνο τις 2 τελευταίες ημέρες, οι παλιές έχουν κρατηθεί.
+  await w.press("hi");
+  await w.runAlarms();
+  assert.equal(w.histCalls, 32);
+  // Μετά από 40 ημέρες οι παλιές ημέρες μένουν στο ιστορικό, ακόμα κι αν ο πάροχος δεν τις δίνει πια.
+  w.clock += 40 * 86400_000;
+  w.heroHist = {};
+  await w.type("/history");
+  await w.runAlarms();
+  assert.match(w.edits.at(-1).text, /HeroSMS — σύνολο \$112\.89[\s\S]*• 10\/01: \$106\.69/);
+  assert.equal(w.bought, 0);
+});
+
+test("ιστορικό: σφάλμα του HeroSMS φαίνεται, χωρίς να χαθούν τα υπόλοιπα", async () => {
+  const w = world({ offer: null });
+  w.histDown = true;
+  await w.type("/history");
+  await w.runAlarms();
+  const t = w.edits.at(-1).text;
+  assert.match(t, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$0\.00/);
+  assert.match(t, /⚠️ Δεν διαβάστηκαν όλες οι ημέρες: SERVER_ERROR/);
+  assert.equal(w.histCalls, 1, "σταματά στο πρώτο σφάλμα");
+  assert.equal(await w.storage.get("hist"), undefined);
+});
+
+test("ιστορικό: αθόρυβη αποθήκευση μία φορά τη μέρα από τον αυτόματο έλεγχο", async () => {
+  const w = world({ offer: null });
+  w.heroHist = { "2027-01-15": [2.5, 10, 4] };
+  await w.bot.cron();
+  await w.runAlarms();
+  assert.equal(w.sent.length, 0, "κανένα μήνυμα");
+  assert.equal(w.histCalls, 30);
+  assert.deepEqual((await w.storage.get("heroDays"))["2027-01-15"], { usd: 2.5, n: 10, ok: 4 });
+  await w.bot.cron(); await w.runAlarms();
+  assert.equal(w.histCalls, 30, "όχι ξανά την ίδια μέρα");
+  w.clock += 86400_000;
+  await w.bot.cron(); await w.runAlarms();
+  assert.equal(w.histCalls, 32, "την επόμενη μέρα μόνο οι 2 τελευταίες ημέρες");
+  assert.equal(w.sent.length, 0);
 });
