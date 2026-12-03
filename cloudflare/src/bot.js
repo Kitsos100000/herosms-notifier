@@ -25,6 +25,8 @@ const DEFAULT_OVERVIEW = "0,24,72,168,336,720";
 const DEFAULT_PRICE_WARN = 0.5;
 const LIVE_EVERY_MS = 5000;   // live SMS 20 λεπτών: κάθε πόσο ρωτά το HeroSMS
 const LIVE_BUDGET = 30;       // κλήσεις ανά γύρο live (μαζί με τα μηνύματα Telegram), κάτω από το όριο 50
+const PRICE_CHECK_EVERY = 5;  // κατά την αγορά: έλεγχος τιμής πριν από κάθε 5 αριθμούς
+const PRICE_EPS = 1e-9;
 const SHORT_MS = 20 * 60 * 1000; // διάρκεια αριθμού 20 λεπτών στους άλλους παρόχους
 const UA = { "User-Agent": "herosms-notifier/1.0" };
 // Ισοτιμίες για να φαίνονται όλα σε $ (π.χ. SMS-Man σε ρούβλια). Δωρεάν, χωρίς κλειδί, ενημερώνεται μία φορά τη μέρα.
@@ -860,7 +862,7 @@ export class Bot {
         if (this.now() / 1000 - (msg.date || 0) > CONFIRM_TTL) {
           return this.edit(msg, "⌛ Η επιβεβαίωση έληξε. Πάτα ξανά ένα κουμπί αγοράς.");
         }
-        return this.startPurchase(msg, key, Number(arg), demo);
+        return this.startPurchase(msg, key, Number(arg), demo, parts[3] != null ? Number(parts[3]) : null);
       }
       if (kind === "p") return this.pickCategory(key);
       if (kind === "o") return this.manualCheck(msg);
@@ -1104,19 +1106,28 @@ export class Bot {
       `🛒 Αγορά ${n} αριθμών\n${await this.label(key)}\n` +
       `Τιμή: ~${this.priceStr(key, price)} / αριθμό → σύνολο ~${m(total)}\n` + converted +
       `Υπόλοιπο${this.multi() ? ` ${this.provName(prov)}` : ""}: ${m(balance.toFixed(2))}\n` + (notes.length ? notes.join("\n") + "\n" : "") +
-      (p ? "Η τελική τιμή ορίζεται από τον πάροχο τη στιγμή της αγοράς. Τα SMS έρχονται live εδώ.\n" : "") +
+      (p ? "Τα SMS έρχονται live εδώ.\n" : "") +
+      `🛡️ Αν η τιμή ανέβει πάνω από ${this.priceStr(key, price)}, η αγορά σταματά και σε ρωτά αν θα συνεχίσεις.\n` +
       "\nΕπιβεβαιώνεις; (λήγει σε 5 λεπτά)";
-    return this.send(text, [[{ text: "✅ Επιβεβαίωση", callback_data: `c|${key}|${n}${d}` },
+    // Η τιμή που βλέπεις μπαίνει στο κουμπί: είναι το ανώτατο όριο της αγοράς.
+    return this.send(text, [[{ text: "✅ Επιβεβαίωση", callback_data: `c|${key}|${n}|${price}${d}` },
       { text: "❌ Ακύρωση", callback_data: "x" }]]);
   }
 
   // ------------------------------------------------------------ αγορά σε παρτίδες (alarm)
 
-  async startPurchase(msg, key, n, demo) {
+  async startPurchase(msg, key, n, demo, maxPrice = null) {
     if (await this.storage.get("job")) {
       return this.send("⏳ Υπάρχει ήδη αγορά σε εξέλιξη. Περίμενε να τελειώσει.");
     }
-    const job = { key, n, demo, bought: [], stop: null, msg: { chat: { id: msg.chat.id }, message_id: msg.message_id } };
+    if (!(maxPrice > 0) && !demo) {
+      // Παλιό κουμπί χωρίς τιμή: όριο = η τιμή αυτή τη στιγμή.
+      const o = await this.offerFor(key);
+      if (!o || o[1] <= 0) return this.edit(msg, `😕 Δεν υπάρχουν πλέον διαθέσιμοι αριθμοί.\n${await this.label(key)}`);
+      maxPrice = o[0];
+    }
+    const job = { key, n, demo, bought: [], stop: null, maxPrice: demo ? null : Number(maxPrice), checkedAt: -1,
+      msg: { chat: { id: msg.chat.id }, message_id: msg.message_id } };
     await this.storage.put("job", job);
     await this.edit(job.msg, `⏳ Αγορά ${n} αριθμών σε εξέλιξη… 0/${n}\n${await this.label(key)}`);
     await this.storage.setAlarm(this.now());
@@ -1153,11 +1164,35 @@ export class Bot {
     const job = await this.storage.get("job");
     if (!job) return false;
     for (let i = 0; i < BATCH && job.bought.length < job.n && !job.stop; i++) {
+      // Έλεγχος τιμής πριν από τον 1ο αριθμό και ανά PRICE_CHECK_EVERY: αν ανέβηκε πάνω από όση επιβεβαίωσες, σταματά.
+      if (job.maxPrice != null && job.checkedAt !== job.bought.length && job.bought.length % PRICE_CHECK_EVERY === 0) {
+        job.checkedAt = job.bought.length;
+        let o;
+        try {
+          o = await this.offerFor(job.key);
+        } catch (e) {
+          job.stop = `δεν μπόρεσα να ελέγξω την τιμή (${e.message})`;
+          job.paused = { reason: "check" };
+          await this.storage.put("job", job);
+          break;
+        }
+        if (o && o[1] > 0 && o[0] > job.maxPrice + PRICE_EPS) {
+          job.stop = `η τιμή ανέβηκε: ${this.priceStr(job.key, job.maxPrice)} → ${this.priceStr(job.key, o[0])}`;
+          job.paused = { reason: "price", price: o[0] };
+          await this.storage.put("job", job);
+          break;
+        }
+      }
       try {
         const b = job.demo
           ? { number: `30690000${String(job.bought.length).padStart(4, "0")}`, id: `demo${job.bought.length}`, cost: DEMO_OFFER[0], end: "—" }
           : await this.buyFor(job.key);
         job.bought.push(b);
+        // Ο πάροχος χρέωσε περισσότερο από όσο επιβεβαίωσες: ο αριθμός κρατιέται, η αγορά σταματά.
+        if (job.maxPrice != null && b.cost != null && Number(b.cost) > job.maxPrice + PRICE_EPS) {
+          job.stop = `η τιμή ανέβηκε: ${this.priceStr(job.key, job.maxPrice)} → ${this.priceStr(job.key, Number(b.cost))}`;
+          job.paused = { reason: "price", price: Number(b.cost) };
+        }
       } catch (e) {
         job.stop = e.message; // π.χ. NO_NUMBERS, NO_BALANCE: σταματά
       }
@@ -1432,6 +1467,20 @@ export class Bot {
     console.log(`αγορά ${job.key}: ${job.bought.length}/${job.n} ${job.demo ? "(demo)" : ""} ${job.stop || ""}`);
     // 20 λεπτά: ζωντανή αναμονή SMS, κάθε κωδικός έρχεται στο Telegram μόλις φτάσει.
     if (!hours && !job.demo && job.bought.length) await this.startLive(job.bought, prov);
+    // Σταμάτησε λόγω τιμής (ή δεν ελέγχθηκε η τιμή): ρωτά αν θα συνεχίσει. Η συνέχεια περνά από νέα επιβεβαίωση.
+    if (job.paused && !job.demo) {
+      const sent = (await this.storage.get("sent")) || {};
+      sent[job.key] = this.now();
+      await this.storage.put("sent", sent);
+      const left = job.n - job.bought.length;
+      const why = job.paused.reason === "price"
+        ? `💲 Η αγορά σταμάτησε: η τιμή ανέβηκε από ${this.priceStr(job.key, job.maxPrice)} σε ${this.priceStr(job.key, job.paused.price)} ανά αριθμό.`
+        : `⚠️ Η αγορά σταμάτησε: ${job.stop}.`;
+      return this.send(`${why}\nΑγοράστηκαν ${job.bought.length}/${job.n} · ${await this.label(job.key)}\n\n` +
+        `Θέλεις να συνεχίσεις τους υπόλοιπους ${left}${job.paused.reason === "price" ? " στη νέα τιμή" : ""}; ` +
+        "Θα δεις πρώτα νέα σύνοψη για επιβεβαίωση.",
+        [[{ text: `▶️ Συνέχεια (${left})`, callback_data: `b|${job.key}|${left}` }, { text: "⏹ Όχι, σταματώ", callback_data: "x" }]]);
+    }
     // Ρωτάει αμέσως για τους υπόλοιπους.
     let rest;
     try {

@@ -82,7 +82,7 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
         w.bought++;
         w.v2 = (w.v2 || 0) + 1;
         if (w.act20) w.act20 = [w.act20[0], w.act20[1] - 1];
-        return json({ activationId: String(5000 + w.v2), phoneNumber: `3069${String(w.v2).padStart(8, "1")}`, activationCost: 0.15,
+        return json({ activationId: String(5000 + w.v2), phoneNumber: `3069${String(w.v2).padStart(8, "1")}`, activationCost: w.v2Cost ?? 0.15,
           currency: 840, activationTime: new Date(w.clock).toISOString(),
           activationEndTime: new Date(w.clock + 20 * 60_000).toISOString(), subtype: 1, status: 4 });
       }
@@ -91,6 +91,7 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
         if (w.failAfter !== null && w.bought >= w.failAfter) return json({ title: "NO_NUMBERS", details: "Numbers Gone" }, 404);
         w.bought++;
         if (w.offer) w.offer = [w.offer[0], w.offer[1] - 1];
+        w.onBuy?.(w);
         return json({ phoneNumber: `3069${String(w.bought).padStart(8, "0")}`, activationId: w.bought, activationCost: 0.13, activationEndTime: "2026-10-27" });
       }
       throw new Error("unexpected hero action " + action);
@@ -111,6 +112,7 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
         if (pm.maxOpen && pm.open >= pm.maxOpen) return text("NO_BALANCE");
         if (!pm.count) return text("NO_NUMBERS");
         pm.count--; pm.open++; pm.n++;
+        pm.onBuy?.(pm);
         return text(`ACCESS_NUMBER:${9000 + pm.n}:3069${String(pm.n).padStart(8, pm.digit)}`);
       }
       if (action === "getStatus") return text(pm.status[p.get("id")] || "STATUS_WAIT_CODE");
@@ -426,8 +428,9 @@ test("αγορά 5: επιβεβαίωση, αγορά, ερώτηση για τ
   assert.equal(w.bought, 0);
   assert.match(w.last().text, /Αγορά 5 αριθμών/);
   assert.match(w.last().text, /σύνολο ~\$0\.65/);
-  assert.deepEqual(w.buttons(w.last()), [`c|${KEY}|5`, "x"]);
-  await w.press(`c|${KEY}|5`);
+  assert.deepEqual(w.buttons(w.last()), [`c|${KEY}|5|0.13`, "x"]);
+  assert.match(w.last().text, /🛡️ Αν η τιμή ανέβει πάνω από \$0\.13, η αγορά σταματά και σε ρωτά/);
+  await w.press(`c|${KEY}|5|0.13`);
   assert.equal(w.bought, 0, "η αγορά γίνεται στο alarm");
   assert.match(w.edits.at(-1).text, /σε εξέλιξη… 0\/5/);
   await w.runAlarms();
@@ -1082,9 +1085,9 @@ test("πάροχοι: αγορά από SMS-Man (όριο 3 ανοιχτών) κ
   assert.match(prep, /Υπόλοιπο SMS-Man: \$11\.96\n/);
   assert.doesNotMatch(prep, /₽/);
   assert.match(prep, /Το SMS-Man επιτρέπει έως 3 ανοιχτούς αριθμούς/);
-  assert.deepEqual(w.buttons(w.last()), ["c|smsman/ot:129:|3", "x"]);
+  assert.deepEqual(w.buttons(w.last()), ["c|smsman/ot:129:|3|49", "x"]);
   assert.equal(sm.calls.includes("getNumber"), false, "καμία αγορά πριν την επιβεβαίωση");
-  await w.press("c|smsman/ot:129:|3");
+  await w.press("c|smsman/ot:129:|3|49");
   await w.runAlarms();
   assert.equal(sm.open, 3);
   assert.equal(w.bought, 0, "τίποτα από το HeroSMS");
@@ -1107,7 +1110,7 @@ test("πάροχοι: αγορά από SMS-Man (όριο 3 ανοιχτών) κ
   assert.match(w.last().text, /🔑 Κωδικός: 555000/);
   // Τέταρτος ενώ είναι ανοιχτοί 3: ο πάροχος λέει NO_BALANCE, το bot εξηγεί.
   await w.press("b|smsman/ot:129:|1");
-  await w.press("c|smsman/ot:129:|1");
+  await w.press("c|smsman/ot:129:|1|49");
   await w.runAlarms();
   assert.ok(w.edits.some(x => /Σταμάτησε: NO_BALANCE \(ή γέμισαν οι 3 ανοιχτοί αριθμοί που επιτρέπει το SMS-Man\)/.test(x.text)));
   await w.tick(21 * 60_000);
@@ -1186,4 +1189,74 @@ test("πάροχοι: σημερινή ισοτιμία για τα ρούβλι
   w2.fxDown = true;
   await w2.type("/check");
   assert.match(w2.last().text, /SMS-Man\n• 20 λεπτά — 25000 αριθμοί · \$0\.61\d? ⚠️/);
+});
+
+// ------------------------------------------------------------ στάση αγοράς όταν ανεβαίνει η τιμή
+
+test("αγορά: η τιμή ανεβαίνει στη μέση -> σταματά, ρωτά, συνεχίζει μόνο με νέα επιβεβαίωση", async () => {
+  const w = world({ offer: [0.4, 100], balance: 100 });
+  await w.press(`b|${KEY}|30`);
+  assert.deepEqual(w.buttons(w.last()), [`c|${KEY}|30|0.4`, "x"]);
+  w.onBuy = x => { if (x.bought === 7) x.offer = [0.45, x.offer[1]]; }; // ανεβαίνει μετά τον 7ο
+  await w.press(`c|${KEY}|30|0.4`);
+  await w.runAlarms();
+  assert.equal(w.bought, 10, "ο έλεγχος πριν από τον 11ο βλέπει την αύξηση");
+  assert.match(w.edits.at(-1).text, /Αγοράστηκαν 10\/30[\s\S]*Σταμάτησε: η τιμή ανέβηκε: \$0\.4 → \$0\.45/);
+  const ask = w.last();
+  assert.match(ask.text, /^💲 Η αγορά σταμάτησε: η τιμή ανέβηκε από \$0\.4 σε \$0\.45 ανά αριθμό\.\nΑγοράστηκαν 10\/30 · Any other – Greece – 7 days\n\nΘέλεις να συνεχίσεις τους υπόλοιπους 20 στη νέα τιμή;/);
+  assert.deepEqual(w.buttons(ask), [`b|${KEY}|20`, "x"]);
+  assert.equal(await w.storage.get("job"), undefined);
+  // Συνέχεια: νέα σύνοψη με τη νέα τιμή, τίποτα πριν την επιβεβαίωση.
+  w.onBuy = null;
+  await w.press(`b|${KEY}|20`);
+  assert.match(w.last().text, /Αγορά 20 αριθμών[\s\S]*Τιμή: ~\$0\.45 \/ αριθμό → σύνολο ~\$9\.00/);
+  assert.equal(w.bought, 10);
+  await w.press(`c|${KEY}|20|0.45`);
+  await w.runAlarms();
+  assert.equal(w.bought, 30);
+  assert.match(w.edits.at(-1).text, /Αγοράστηκαν 20\/20/);
+});
+
+test("αγορά: η τιμή πέφτει -> συνεχίζει κανονικά· ίδια τιμή -> κανένα πρόβλημα", async () => {
+  const w = world({ offer: [0.4, 100], balance: 100 });
+  w.onBuy = x => { if (x.bought === 3) x.offer = [0.3, x.offer[1]]; };
+  await w.press(`c|${KEY}|12|0.4`);
+  await w.runAlarms();
+  assert.equal(w.bought, 12);
+  assert.doesNotMatch(w.edits.at(-1).text, /Σταμάτησε/);
+});
+
+test("αγορά: ο πάροχος χρεώνει πάνω από την τιμή -> κρατά τον αριθμό και σταματά (20 λεπτά)", async () => {
+  const w = world({ offer: null });
+  w.act20 = [0.15, 100];
+  await w.press("c|ot:129:|10|0.15");
+  w.v2Cost = 0.15;
+  const orig = w.fetch;
+  await w.runAlarms(); // όλα στα 0.15
+  assert.equal(w.v2, 10);
+  w.v2Cost = 0.19;
+  await w.press("c|ot:129:|10|0.15");
+  await w.runAlarms();
+  assert.equal(w.v2, 11, "σταματά αμέσως μετά τον ακριβό αριθμό");
+  assert.match(w.sent.filter(m => /💲 Η αγορά σταμάτησε/.test(m.text)).at(-1).text, /από \$0\.15 σε \$0\.19/);
+  assert.ok(orig);
+});
+
+test("αγορά: δεν μπορεί να ελεγχθεί η τιμή -> σταματά και ρωτά (άλλος πάροχος)", async () => {
+  const w = world({ offer: null, providers: true });
+  const fs = w.provMocks.fivesim;
+  await w.press("c|fivesim/ot:129:|8|0.56");
+  // Μετά τους πρώτους 5 ο πάροχος πέφτει πριν από τον έλεγχο.
+  fs.onBuy = m => { if (m.n === 5) m.down = true; };
+  await w.runAlarms();
+  assert.equal(fs.n, 5);
+  assert.match(w.last().text, /^⚠️ Η αγορά σταμάτησε: δεν μπόρεσα να ελέγξω την τιμή \(HTTP_403/);
+  assert.deepEqual(w.buttons(w.last()), ["b|fivesim/ot:129:|3", "x"]);
+  // Η τιμή του 5sim ανεβαίνει: σταματά πριν αγοράσει ακριβά.
+  fs.down = false; fs.onBuy = null; fs.cost = 0.7;
+  await w.press("c|fivesim/ot:129:|3|0.56");
+  await w.runAlarms();
+  assert.equal(fs.n, 5, "κανένας αριθμός στην ακριβότερη τιμή");
+  assert.match(w.last().text, /από \$0\.56 σε \$0\.62 ανά αριθμό/);
+  for (const m of Object.values(w.provMocks)) assert.ok(!m.calls.includes("setStatus"));
 });
