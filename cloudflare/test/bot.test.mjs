@@ -121,6 +121,17 @@ function world({ offer = [0.13, 300], balance = 16.09, failAfter = null, heroDow
       const lim = Number(u.searchParams.get("limit")) || 20, page = Number(u.searchParams.get("page")) || 1;
       return json({ pages: Math.ceil(rows.length / lim), currency: "RUB", data: rows.slice((page - 1) * lim, page * lim) });
     }
+    // Ψεύτικο βιβλίο κινήσεων 5sim (v1/user/payments με Bearer token): μόνο ανάγνωση.
+    if (url.startsWith("https://5sim.test/v1/")) {
+      const u = new URL(url);
+      assert.equal(u.pathname, "/v1/user/payments", "μόνο ανάγνωση κινήσεων");
+      assert.equal(init?.method || "GET", "GET");
+      w.fiveCalls = (w.fiveCalls || 0) + 1;
+      if (init.headers.Authorization !== "Bearer jwt-5") return text("", 401);
+      const rows = w.fivePay || [];
+      const lim = Number(u.searchParams.get("limit")), off = Number(u.searchParams.get("offset"));
+      return json({ Data: rows.slice(off, off + lim), PaymentTypes: [{ Name: "charge" }, { Name: "buy" }], Total: rows.length });
+    }
     // Ψεύτικοι άλλοι πάροχοι (API τύπου SMS-Activate). Μόνο αυτές οι ενέργειες επιτρέπονται: ποτέ setStatus (ακύρωση).
     const pm = w.provMocks && Object.values(w.provMocks).find(m => url.startsWith(m.base + "?"));
     if (pm) {
@@ -1318,8 +1329,8 @@ test("ιστορικό: HeroSMS και SMS-Man από τους παρόχους,
   assert.equal(w.manCalls, 1, "μία σελίδα SMS-Man");
   const h = w.edits.at(-1);
   // SMS-Man: 147₽ + 49₽ = 196₽ × 0.0125 = $2.45 → σύνολο 112.89 + 2.45
-  assert.match(h.text, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$115\.34\n\n/);
-  assert.match(h.text, /🦸 HeroSMS — σύνολο \$112\.89 \(20\/12 – 15\/01\)\n• 15\/01: \$1\.20 · 8 αριθμοί \(3 με SMS\)\n• 10\/01: \$106\.69 · 6784 αριθμοί \(404 με SMS\)\n• 20\/12: \$5\.00 · 10 αριθμοί \(2 με SMS\)\n\n/);
+  assert.match(h.text, /^📒 Ιστορικό εξόδων\n💵 Σύνολο εξόδων: \$115\.34\n\n/);
+  assert.match(h.text, /🦸 HeroSMS — σύνολο \$112\.89 \(20\/12\/26 – 15\/01\)\n• 15\/01: \$1\.20 · 8 αριθμοί \(3 με SMS\)\n• 10\/01: \$106\.69 · 6784 αριθμοί \(404 με SMS\)\n• 20\/12\/26: \$5\.00 · 10 αριθμοί \(2 με SMS\)\n\n/);
   assert.match(h.text, /🏪 SMS-Man — σύνολο \$2\.45 \(10\/01 – 15\/01\)\n• 15\/01: \$1\.84 · 3 αριθμοί \(2 με SMS\)\n• 10\/01: \$0\.61 · 1 αριθμός \(1 με SMS\)\n\n/);
   assert.doesNotMatch(h.text, /02\/01/, "ημέρα χωρίς χρέωση δεν φαίνεται");
   assert.match(h.text, /🏪 5sim — σύνολο \$0\.00\n• Καμία αγορά από το bot \(καταγραφή από 15\/01\)/);
@@ -1367,7 +1378,7 @@ test("ιστορικό: σφάλμα του HeroSMS φαίνεται, χωρίς
   await w.type("/history");
   await w.runAlarms();
   const t = w.edits.at(-1).text;
-  assert.match(t, /^📒 Ιστορικό εξόδων\n💵 Σύνολο όλων: \$0\.00/);
+  assert.match(t, /^📒 Ιστορικό εξόδων\n💵 Σύνολο εξόδων: \$0\.00/);
   assert.match(t, /⚠️ Δεν διαβάστηκαν όλες οι ημέρες: SERVER_ERROR/);
   assert.equal(w.histCalls, 1, "σταματά στο πρώτο σφάλμα");
   assert.equal(await w.storage.get("hist"), undefined);
@@ -1387,4 +1398,43 @@ test("ιστορικό: αθόρυβη αποθήκευση μία φορά τη
   await w.bot.cron(); await w.runAlarms();
   assert.equal(w.histCalls, 32, "την επόμενη μέρα μόνο οι 2 τελευταίες ημέρες");
   assert.equal(w.sent.length, 0);
+});
+
+test("ιστορικό: 5sim με token (αγορές και καταθέσεις) και εισαγωγή από τις σελίδες λογαριασμού", async () => {
+  const P = JSON.parse(PROVIDERS);
+  P[1].token = "jwt-5";
+  P.push({ id: "svn", name: "SMS-Verification", base: "https://sv.test/stubs/handler_api", key: "vk" });
+  const w = world({ offer: null, providers: true, env: { PROVIDERS: JSON.stringify(P) } });
+  // Νεότερα πρώτα, όπως το πραγματικό. 31/12 22:30 UTC = 01/01 00:30 Ελλάδας.
+  w.fivePay = [
+    { ID: 4, TypeName: "buy", ProviderName: "other", Amount: -0.6, Balance: 13.38, CreatedAt: "2027-01-14T11:15:58.5Z" },
+    { ID: 3, TypeName: "buy", ProviderName: "other", Amount: -0.6, Balance: 13.98, CreatedAt: "2027-01-14T11:05:30.2Z" },
+    { ID: 2, TypeName: "charge", ProviderName: "crypto4", Amount: 15.18, Balance: 14.58, CreatedAt: "2027-01-14T10:55:48Z" },
+    { ID: 1, TypeName: "buy", ProviderName: "other", Amount: -0.6, Balance: 0, CreatedAt: "2026-12-31T22:30:00Z" },
+  ];
+  const res = await w.bot.importHistory({ providers: {
+    hero: { days: { "2026-10-20": { usd: 40, n: 100, ok: 90 } }, deps: { "2026-11-13": 163.2795, "2027-01-02": 10, "κακό": 5 } },
+    svn: { days: { "2026-11-26": { usd: 57.04, n: 241, ok: 63 }, "2023-06-10": { usd: 6.33, n: 108, ok: 96 } }, deps: { "2023-06-10": 25 } },
+    smsman: { deps: { "2027-01-05": 19.95 } },
+    bogus: { deps: { "2027-01-01": 1 } },
+  } });
+  assert.deepEqual(res, { ok: true, imported: { hero: { deps: 2, days: 1 }, svn: { deps: 1, days: 2 }, smsman: { deps: 1, days: 0 } } });
+  await w.type("/history");
+  await w.runAlarms();
+  assert.equal(w.fiveCalls, 1);
+  const t = w.edits.at(-1).text;
+  assert.match(t, /^📒 Ιστορικό εξόδων\n💵 Σύνολο εξόδων: \$105\.17\n💳 Σύνολο καταθέσεων: \$233\.41\n\n/);
+  assert.match(t, /🦸 HeroSMS — σύνολο \$40\.00 \(20\/10\/26 – 20\/10\/26\)\n• 20\/10\/26: \$40\.00 · 100 αριθμοί \(90 με SMS\)\n💳 Καταθέσεις — σύνολο \$173\.28\n• 02\/01: \$10\.00\n• 13\/11\/26: \$163\.28\n\n/);
+  assert.match(t, /🏪 SMS-Man — σύνολο \$0\.00\n• Καμία χρέωση στο ιστορικό του\n💳 Καταθέσεις — σύνολο \$19\.95\n• 05\/01: \$19\.95\n\n/);
+  assert.match(t, /🏪 5sim — σύνολο \$1\.80 \(01\/01 – 14\/01\)\n• 14\/01: \$1\.20 · 2 αριθμοί\n• 01\/01: \$0\.60 · 1 αριθμός\n💳 Καταθέσεις — σύνολο \$15\.18\n• 14\/01: \$15\.18\n\n/);
+  assert.match(t, /🏪 SMS-Verification — σύνολο \$63\.37 \(10\/06\/23 – 26\/11\/26\)\n• 26\/11\/26: \$57\.04 · 241 αριθμοί \(63 με SMS\)\n• 10\/06\/23: \$6\.33 · 108 αριθμοί \(96 με SMS\)\n💳 Καταθέσεις — σύνολο \$25\.00\n• 10\/06\/23: \$25\.00\n\n/);
+  assert.match(t, /5sim: όλο το βιβλίο κινήσεων/);
+  assert.match(t, /HeroSMS, SMS-Man, SMS-Verification: καταθέσεις\/αγορές από τη σελίδα λογαριασμού σου \(ενημέρωση 15\/01\)/);
+  assert.doesNotMatch(t, /δεν δίνουν ιστορικό στο API/);
+  // Ληγμένο token: φαίνεται, τα αποθηκευμένα μένουν.
+  P[1].token = "old";
+  const w2 = world({ offer: null, providers: true, env: { PROVIDERS: JSON.stringify(P) } });
+  await w2.type("/history");
+  await w2.runAlarms();
+  assert.match(w2.edits.at(-1).text, /5sim — σύνολο \$0\.00[\s\S]*⚠️ Δεν διαβάστηκε το ιστορικό του τώρα: 5SIM_TOKEN/);
 });
